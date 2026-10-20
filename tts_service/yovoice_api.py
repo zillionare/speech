@@ -25,7 +25,9 @@ from fastapi.responses import FileResponse
 
 from . import yovoice_bridge as bridge
 from .config import Config
+from .engines.yovoice_remote import YovoiceRemoteEngine
 from .models import PodcastProject
+from .music_manager import MusicManager
 from .podcast_manager import PodcastManager
 from .sample_manager import SampleManager
 
@@ -133,11 +135,13 @@ class YovoiceBackend:
         engine_provider: Callable[[], Any],
         preferences_path: Path,
         live_speakers: Iterable[str] = (),
+        music_manager: Optional[MusicManager] = None,
     ):
         self.config = config
         self.sample_manager = sample_manager
         self.podcast_manager = podcast_manager
         self.outputs_dir = Path(outputs_dir)
+        self.music_manager = music_manager or MusicManager(self.outputs_dir / "music", self.outputs_dir)
         self.engine_provider = engine_provider
         self.preferences_path = Path(preferences_path)
         self.live_speakers = list(live_speakers)
@@ -151,6 +155,8 @@ class YovoiceBackend:
         # yovoice 服务里的模型目录：TTL 缓存，避免每次 state.get 都打网络。
         self._remote_models_cache: Optional[tuple[float, list[dict[str, Any]], list[dict[str, Any]]]] = None
         self._remote_models_lock = threading.Lock()
+        # yovoice 内核版本与最低要求：音乐模型按它判断内核是否够新。
+        self._remote_status_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._local_api = {
             "enabled": False,
             "port": 8080,
@@ -228,9 +234,11 @@ class YovoiceBackend:
             live_speakers=self.live_speakers,
             activity=activity,
             runtime_backend=self._preferences.get("backend"),
-            runtime_version=None,
+            runtime_version=self._remote_status().get("runtimeVersion"),
             models=installed,
             runtime_path=self._models_endpoint()[0] or None,
+            music_drafts=self.music_manager.list_drafts(),
+            music_history=self.music_manager.list_generations(),
         )
         state["characters"] = characters
         return state
@@ -270,6 +278,30 @@ class YovoiceBackend:
             catalog if isinstance(catalog, list) else [],
             installed if isinstance(installed, list) else [],
         )
+
+    def _fetch_remote_status(self) -> dict[str, Any]:
+        base, token = self._models_endpoint()
+        if not base:
+            return {}
+        request = urllib.request.Request(f"{base}/v1/status")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=_REMOTE_MODELS_TIMEOUT) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            logger.debug("无法读取 yovoice 内核状态（%s）：%s", base, exc)
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _remote_status(self) -> dict[str, Any]:
+        """yovoice 内核状态；带 TTL 缓存，不可达时返回空，界面按「未就绪」处理。"""
+        now = time.monotonic()
+        if self._remote_status_cache and now - self._remote_status_cache[0] < _REMOTE_MODELS_TTL:
+            return dict(self._remote_status_cache[1])
+        status = self._fetch_remote_status()
+        self._remote_status_cache = (now, status)
+        return dict(status)
 
     def _remote_models(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """返回 (目录, 已安装)；带 TTL 缓存，yovoice 不可达时回退到配置的默认模型。"""
@@ -351,10 +383,14 @@ class YovoiceBackend:
 
     # 状态与偏好
     def _rpc_state_get(self, _data: Any) -> dict[str, Any]:
+        status = self._remote_status()
         return {
             "state": self.state(),
             "catalog": self.catalog(),
-            "engine": {"version": "", "minimum": ""},
+            "engine": {
+                "version": status.get("engineVersion") or "",
+                "minimum": status.get("engineMinimum") or "",
+            },
         }
 
     def _rpc_preferences_save(self, data: Any) -> bool:
@@ -379,9 +415,15 @@ class YovoiceBackend:
 
     # 作品
     def _rpc_draft_save(self, data: Any) -> bool:
-        project_id = str((data or {}).get("id") or "").strip()
+        draft = data if isinstance(data, dict) else {}
+        project_id = str(draft.get("id") or "").strip()
         if not project_id:
             raise RpcError(ERROR_REQUEST_INVALID)
+        # 音乐草稿含 lyrics / modelOptions 等字段，配音作品模型装不下，单独存。
+        if str(draft.get("kind") or "") == "music":
+            self.music_manager.save_draft(draft)
+            self.notify()
+            return True
         existing = self.podcast_manager.get_project(project_id)
         fields = bridge.draft_to_project(data, existing=existing)
         self.podcast_manager.replace_segments(
@@ -398,17 +440,22 @@ class YovoiceBackend:
         if running and busy_project == project_id:
             raise RpcError(ERROR_BUSY)
         self.podcast_manager.delete_project(project_id)
+        for filename in self.music_manager.delete_draft(project_id):
+            (self.outputs_dir / filename).unlink(missing_ok=True)
         self.notify()
         return True
 
     # 生成
     def _rpc_generation_start(self, data: Any) -> bool:
-        project_id = str((data or {}).get("id") or "").strip()
+        draft = data if isinstance(data, dict) else {}
+        project_id = str(draft.get("id") or "").strip()
         if not project_id:
             raise RpcError(ERROR_REQUEST_INVALID)
         with self._lock:
             if self._activity and self._activity.get("status") == "running":
                 raise RpcError(ERROR_BUSY)
+        if str(draft.get("kind") or "") == "music":
+            return self._start_music_generation(draft, project_id)
         existing = self.podcast_manager.get_project(project_id)
         fields = bridge.draft_to_project(data, existing=existing)
         project: PodcastProject = self.podcast_manager.replace_segments(
@@ -437,6 +484,67 @@ class YovoiceBackend:
         ).start()
         return True
 
+    # ── 音乐生成 ────────────────────────────────────────────
+
+    def _start_music_generation(self, draft: dict[str, Any], project_id: str) -> bool:
+        draft = dict(draft)
+        self.music_manager.save_draft(draft)
+        self._cancel.clear()
+        started = bridge.now_iso()
+        self._set_activity(
+            "running", kind="generate", code=bridge.ACTIVITY_GENERATE,
+            projectId=project_id, total=1, received=0, startedAt=started,
+            modelId=draft.get("modelId"), cueId=None, characterId=None, requestId=None,
+            params=None, errorCode=None, errorParams=None,
+        )
+        self.notify()
+        threading.Thread(
+            target=self._run_music_generation, args=(draft, project_id, started), daemon=True
+        ).start()
+        return True
+
+    def _run_music_generation(self, draft: dict[str, Any], project_id: str, started: str) -> None:
+        model_id = draft.get("modelId")
+        try:
+            engine = YovoiceRemoteEngine(self.config, self.sample_manager)
+            audio = engine.generate_music(draft)
+            if self._cancel.is_set():
+                self._set_activity(
+                    "cancelled", kind="generate", code=bridge.ACTIVITY_CANCELLED,
+                    projectId=project_id, total=1, received=0, startedAt=started,
+                    modelId=model_id, cueId=None, characterId=None, requestId=None,
+                    params=None, errorCode=None, errorParams=None,
+                )
+                self.notify()
+                return
+            filename = self.music_manager.new_audio_filename()
+            target = self.outputs_dir / filename
+            target.write_bytes(audio)
+            self.music_manager.append_generation(project_id, {
+                "id": uuid.uuid4().hex,
+                "title": str(draft.get("title") or "").strip() or "未命名作品",
+                "fileName": filename,
+                "createdAt": bridge.now_iso(),
+                "duration": audio_duration(target),
+                "settings": dict(draft),
+            })
+            self._set_activity(
+                "completed", kind="generate", code=bridge.ACTIVITY_COMPLETED,
+                projectId=project_id, total=1, received=1, startedAt=started,
+                modelId=model_id, cueId=None, characterId=None, requestId=None,
+                params=None, errorCode=None, errorParams=None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 失败要如实回报给界面
+            logger.exception("音乐生成失败：%s", project_id)
+            self._set_activity(
+                "failed", kind="generate", code=bridge.ACTIVITY_FAILED,
+                projectId=project_id, total=1, received=0, startedAt=started,
+                modelId=model_id, cueId=None, characterId=None, requestId=None,
+                params=None, errorCode=bridge.ERROR_GENERATE_FAILED,
+                errorParams={"detail": str(exc)},
+            )
+        self.notify()
+
     def _rpc_operation_cancel(self, _data: Any) -> bool:
         with self._lock:
             activity = self._activity
@@ -444,7 +552,14 @@ class YovoiceBackend:
             self._cancel.set()
         return True
 
-    def _rpc_generation_lyricTimes(self, _data: Any) -> bool:
+    def _rpc_generation_lyricTimes(self, data: Any) -> bool:
+        payload = data if isinstance(data, dict) else {}
+        generation_id = str(payload.get("id") or "")
+        times = payload.get("times")
+        if generation_id and isinstance(times, list):
+            cleaned = [float(item) for item in times if isinstance(item, (int, float))]
+            if self.music_manager.update_generation(generation_id, lyricTimes=cleaned or None):
+                self.notify()
         return True
 
     # 音色
@@ -513,6 +628,7 @@ class YovoiceBackend:
             projects=self.podcast_manager.list_projects(),
             voices=self.voices(),
             voice_durations={},
+            music_history=self.music_manager.list_generations(),
         )
 
     def _rpc_assets_delete(self, data: Any) -> list[dict[str, Any]]:
@@ -536,6 +652,11 @@ class YovoiceBackend:
             if self.sample_manager.get(item_id) is None:
                 raise RpcError(ERROR_AUDIO_MISSING)
             self.sample_manager.delete_voice(item_id)
+            return
+        # 音乐版本按生成记录 ID 删除；配音分段按 `podcast~…~文件` 令牌定位。
+        music_filename = self.music_manager.delete_generation(item_id)
+        if music_filename:
+            (self.outputs_dir / music_filename).unlink(missing_ok=True)
             return
         parsed = bridge.parse_segment_token(item_id)
         if parsed is None:

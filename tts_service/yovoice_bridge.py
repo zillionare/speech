@@ -211,15 +211,31 @@ def _generation_title(speaker: str, text: str) -> str:
 # ── 草稿 → 作品 ─────────────────────────────────────────────
 
 
+def _speaker_voice(item: dict[str, Any]) -> str:
+    """说话人对应的音色：优先取 settings.voiceId（界面里选的音色），其次角色名。"""
+    settings = item.get("settings") or {}
+    return str(settings.get("voiceId") or "").strip() or (item.get("sourceName") or "").strip()
+
+
+def _cue_voice(cue: dict[str, Any], speakers: dict[Any, str], default_voice: str) -> str:
+    """单句的音色：依次取演绎快照、说话人音色、草稿默认音色。"""
+    performance = cue.get("performance")
+    settings = performance.get("settings") if isinstance(performance, dict) else None
+    voice = str(settings.get("voiceId") or "").strip() if isinstance(settings, dict) else ""
+    return voice or speakers.get(cue.get("speakerId") or "", "") or default_voice
+
+
 def draft_to_project(draft: dict[str, Any], *, existing: Optional[PodcastProject] = None) -> dict[str, Any]:
     """把界面里的草稿还原成可保存的播客作品字段。"""
     existing_segments = list(existing.segments) if existing else []
     subtitles = draft.get("subtitles") or {}
-    speakers = {s.get("id"): (s.get("sourceName") or "").strip() for s in subtitles.get("speakers") or []}
+    # 界面把「选中的音色」放在草稿或说话人的 voiceId 上，这里统一落到段的 speaker。
+    default_voice = str(draft.get("voiceId") or "").strip()
+    speakers = {s.get("id"): _speaker_voice(s) for s in subtitles.get("speakers") or []}
     cues = list(subtitles.get("cues") or [])
 
     if not cues:
-        segments = _text_to_segments(draft.get("text") or "", existing_segments)
+        segments = _text_to_segments(draft.get("text") or "", existing_segments, default_voice)
     else:
         cues.sort(key=lambda cue: (float(cue.get("start") or 0.0), str(cue.get("id") or "")))
         clips = _collect_clips(draft)
@@ -241,7 +257,7 @@ def draft_to_project(draft: dict[str, Any], *, existing: Optional[PodcastProject
             carry = by_filename.get(filename) if filename else None
             if carry is None and index < len(existing_segments):
                 carry = existing_segments[index]
-            name = speakers.get(cue.get("speakerId") or "", "")
+            name = _cue_voice(cue, speakers, default_voice)
             segments.append(_segment_fields(index, cue, name, filename, duration, carry))
 
     project_id = str(draft.get("id") or "")
@@ -292,7 +308,7 @@ def _segment_fields(
     }
 
 
-def _text_to_segments(text: str, existing_segments: list[PodcastSegment]) -> list[dict[str, Any]]:
+def _text_to_segments(text: str, existing_segments: list[PodcastSegment], default_voice: str = "") -> list[dict[str, Any]]:
     tagged, is_tagged = _parse_tagged_dialogue(text)
     if is_tagged:
         entries = [(entry["speaker"], entry["text"]) for entry in tagged]
@@ -301,7 +317,7 @@ def _text_to_segments(text: str, existing_segments: list[PodcastSegment]) -> lis
     segments = []
     for index, (speaker, body) in enumerate(entries):
         carry = existing_segments[index] if index < len(existing_segments) else None
-        segments.append(_segment_fields(index, {"text": body}, speaker, None, 0.0, carry))
+        segments.append(_segment_fields(index, {"text": body}, speaker or default_voice, None, 0.0, carry))
     return segments
 
 
@@ -319,6 +335,8 @@ def build_state(
     runtime_version: Optional[str] = None,
     models: Optional[list[dict[str, Any]]] = None,
     runtime_path: Optional[str] = None,
+    music_drafts: Iterable[dict[str, Any]] = (),
+    music_history: Iterable[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     voice_names = [voice["id"] for voice in voices]
     drafts: list[dict[str, Any]] = []
@@ -327,6 +345,9 @@ def build_state(
         draft, generations = project_to_draft(project, voice_names=voice_names, live_speakers=live_speakers)
         drafts.append(draft)
         history.extend(generations)
+    # 音乐草稿原样交给界面，它的生成版本也一并计入历史。
+    drafts.extend(dict(item) for item in music_drafts)
+    history.extend(dict(item) for item in music_history)
     drafts.sort(key=lambda item: (item.get("updatedAt") or ""), reverse=True)
     history.sort(key=lambda item: (item.get("createdAt") or ""), reverse=True)
     return {
@@ -352,6 +373,7 @@ def build_assets(
     projects: list[PodcastProject],
     voices: list[dict[str, Any]],
     voice_durations: dict[str, float],
+    music_history: Iterable[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """资源页的一行：生成音频、音色与作品导入的素材。"""
     assets: list[dict[str, Any]] = []
@@ -389,6 +411,23 @@ def build_assets(
                 "bytes": -1,
                 "users": [],
             })
+    for generation in music_history:
+        settings = generation.get("settings") or {}
+        duration = float(generation.get("duration") or 0.0)
+        assets.append({
+            "kind": "generation",
+            "id": generation.get("id"),
+            "name": generation.get("title") or settings.get("title") or "",
+            "media": "outputs",
+            "fileName": generation.get("fileName") or "",
+            "projectId": settings.get("id"),
+            "projectTitle": settings.get("title"),
+            "projectKind": "music",
+            "createdAt": generation.get("createdAt") or now_iso(),
+            "duration": duration,
+            "bytes": _estimate_bytes(duration),
+            "users": [],
+        })
     for voice in voices:
         assets.append({
             "kind": "voice",

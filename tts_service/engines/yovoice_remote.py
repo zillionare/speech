@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import soundfile as sf
 
@@ -139,6 +139,43 @@ class YovoiceRemoteEngine(BaseEngine):
             output_format=output_format,
             instructions=instructions,
         )
+
+    def generate_music(self, draft: dict[str, Any]) -> bytes:
+        """Ask the remote music model (ACE-Step / YuE2) for a song.
+
+        Music drafts carry the style in `text`, the lyrics and the model
+        options grouped by family at the top level, matching the web draft.
+        """
+        payload: dict[str, Any] = {
+            "text": str(draft.get("text") or ""),
+            "modelId": str(draft.get("modelId") or self.model_id),
+        }
+        for key in ("lyrics", "abc", "synthesisLanguage", "language"):
+            value = draft.get(key)
+            if value:
+                payload[key] = str(value)
+        if draft.get("instrumental"):
+            payload["instrumental"] = True
+        options = draft.get("modelOptions")
+        if isinstance(options, dict) and options:
+            payload["modelOptions"] = options
+        if draft.get("seed") is not None:
+            payload["seed"] = int(draft["seed"])
+        request = urllib.request.Request(
+            f"{self.base_url}/v1/generate",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._request_headers(),
+            method="POST",
+        )
+        try:
+            # 音乐生成比语音慢得多，本地服务默认给到 30 分钟。
+            with urllib.request.urlopen(request, timeout=1800) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Yovoice HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Yovoice connection failed: {exc.reason}") from exc
 
     def _ensure_voice_id(self, speaker: str, wav_path: Path) -> str:
         """Upload the reference wav once and cache the returned voice id."""

@@ -22,6 +22,7 @@ from .base import (
     _apply_audio_effects,
     _parse_tagged_dialogue,
     _strip_markdown_headings,
+    generate_single_with_pauses,
 )
 
 
@@ -133,7 +134,8 @@ class YovoiceRemoteEngine(BaseEngine):
                 ),
                 instructions=instructions,
             )
-        return self.generate_single(
+        return generate_single_with_pauses(
+            self,
             text=text,
             voice=preferred_voice,
             output_format=output_format,

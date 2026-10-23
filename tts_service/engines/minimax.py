@@ -25,6 +25,7 @@ from .base import (
     _concatenate_audio_segments,
     _parse_tagged_dialogue,
     _strip_markdown_headings,
+    generate_single_with_pauses,
 )
 
 
@@ -114,7 +115,8 @@ class MiniMaxEngine(BaseEngine):
                 instructions=instructions,
             )
 
-        return self.generate_single(
+        return generate_single_with_pauses(
+            self,
             text=text,
             voice=preferred_voice,
             output_format=output_format,

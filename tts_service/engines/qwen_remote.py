@@ -129,9 +129,15 @@ class QwenRemoteEngine(BaseEngine):
             )
             return self._post_process(result)
 
-        # Short non-dialogue text: single voice fast path
+        # Short non-dialogue text: single voice, still beat-by-beat for pauses.
         target_voice = preferred_voice or self.config.voices.default_voice
-        return self.generate_single(text=text, voice=target_voice, output_format=output_format, instructions=instructions)
+        return generate_single_with_pauses(
+            self,
+            text=text,
+            voice=target_voice,
+            output_format=output_format,
+            instructions=instructions,
+        )
 
     def _generate_tagged_segments(
         self,

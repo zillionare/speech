@@ -168,17 +168,14 @@ class LocalVibeVoiceEngine(BaseEngine):
             )
             return self._post_process(result)
 
-        with self._generation_lock:
-            self._ensure_runtime_loaded()
-            default_sample = self.sample_manager.resolve_or_default(self.config.voices.default_voice)
-            normalized_script, ordered_samples, resolutions = self._build_dialogue_script(
-                normalized_text,
-                preferred_voice=preferred_voice,
-                voice_mapping=voice_mapping or {},
-                default_sample=default_sample,
-            )
-            result = self._generate_one(normalized_script, ordered_samples, resolutions, output_format)
-            return self._post_process(result)
+        # Short narration: still split into sentences so it does not rush.
+        return generate_single_with_pauses(
+            self,
+            text=normalized_text,
+            voice=preferred_voice,
+            output_format=output_format,
+            instructions=instructions,
+        )
 
     def _generate_tagged_segments(
         self,

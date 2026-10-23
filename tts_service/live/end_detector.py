@@ -91,6 +91,22 @@ def tokenize_text(text: str) -> list[str]:
     return tokens
 
 
+# ASR 在静音/噪声上常见的纯语气词幻觉，例如连续输出“嗯嗯嗯”“呃……”。
+_FILLER_CHARS = frozenset("嗯呃额哦噢唔呣唉哎啊")
+_FILLER_PUNCT = frozenset(" \t\r\n，。、；：！？,.!?;:…—~～“”‘’\"'()（）【】[]{}-_")
+
+
+def is_filler_text(text: str) -> bool:
+    """判断文本是否只由语气词/标点组成（静音幻觉），空文本也算。
+
+    这类结果不应写入转写记录，否则提词和对齐会被“嗯嗯嗯”污染。
+    """
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return all(ch in _FILLER_CHARS or ch in _FILLER_PUNCT for ch in stripped)
+
+
 def compute_alignment_ratio(asr_text: str, target_text: str) -> float:
     """Compute alignment ratio using token-level LCS.
 

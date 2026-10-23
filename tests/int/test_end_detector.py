@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 from tts_service.live.end_detector import (
     EndDetector, normalize_text, compute_alignment_ratio,
-    longest_common_subsequence_length,
+    is_filler_text, longest_common_subsequence_length,
 )
 
 
@@ -34,6 +34,27 @@ class NormalizeTextTests(unittest.TestCase):
 
     def test_lowercases(self):
         self.assertEqual(normalize_text("Hello WORLD"), "helloworld")
+
+
+class FillerTextTests(unittest.TestCase):
+    """静音时 ASR 常输出纯语气词，应被识别并丢弃。"""
+
+    def test_repeated_filler_is_filler(self):
+        self.assertTrue(is_filler_text("嗯嗯嗯"))
+        self.assertTrue(is_filler_text("嗯。嗯！嗯……"))
+        self.assertTrue(is_filler_text("呃 额 啊"))
+
+    def test_empty_is_filler(self):
+        self.assertTrue(is_filler_text(""))
+        self.assertTrue(is_filler_text("   "))
+
+    def test_real_speech_is_not_filler(self):
+        self.assertFalse(is_filler_text("大家好"))
+        self.assertFalse(is_filler_text("嗯，大家好"))
+        self.assertFalse(is_filler_text("coding"))
+
+    def test_punctuation_only_is_filler(self):
+        self.assertTrue(is_filler_text("。。。"))
 
 
 class LCSTests(unittest.TestCase):

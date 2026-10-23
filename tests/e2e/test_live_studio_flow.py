@@ -313,7 +313,9 @@ class LiveStudioE2ETests(unittest.TestCase):
                             if frame["type"] == "segment_start":
                                 current_idx = frame["index"]
                             elif frame["type"] == "state" and frame["state"] == "RECORDING":
-                                for _ in range(8):
+                                # 20 帧语音(约 5.1s)先凑满一个 4s chunk，剩余语音在
+                                # 静音 flush 时作为第二个 chunk 转写；纯静音块会被服务端跳过。
+                                for _ in range(20):
                                     ws.send_bytes(speech_frame)
                                 for _ in range(8):
                                     ws.send_bytes(silence_frame)
@@ -326,6 +328,78 @@ class LiveStudioE2ETests(unittest.TestCase):
                     starts = [f for f in frames if f["type"] == "segment_start"]
                     self.assertEqual([f["source"] for f in starts], ["live", "tts"])
                     self.assertIn("finished", [f["type"] for f in frames])
+            finally:
+                restore()
+
+    def test_asr_skips_pure_silence_and_filler_results(self):
+        """静音块不送 ASR；纯“嗯”结果也不产生 asr_partial。"""
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+
+        from tts_service.live.asr_engine import ASRResult
+
+        calls = []
+
+        class _FakeASR:
+            def __init__(self, _cfg):
+                self._ready = True
+
+            @property
+            def is_ready(self):
+                return self._ready
+
+            @property
+            def is_warming(self):
+                return False
+
+            @property
+            def progress(self):
+                return {"status": "ready", "progress": 1.0, "downloaded_bytes": 0,
+                        "total_bytes": 0, "message": "ready", "error": None}
+
+            def start_warmup(self):
+                return True
+
+            async def transcribe_chunk(self, _pcm):
+                calls.append(1)
+                return ASRResult(text="嗯嗯嗯，呃……", audio_ms=1000)
+
+        with patch("tts_service.live.asr_engine.EmbeddedASR", _FakeASR):
+            app, restore = _make_app(self.tmpdir, asr_enabled=True)
+            try:
+                with TestClient(app) as client:
+                    resp = client.post("/api/live/start", json={
+                        "text": "Aaron: 这一句只用来验证静音过滤",
+                    })
+                    sid = resp.json()["session_id"]
+                    silence_frame = b"\x00\x00" * 4096
+                    frames = []
+                    sent = False
+                    with client.websocket_connect(f"/ws/live/{sid}") as ws:
+                        current_idx = -1
+                        while len(frames) < 60:
+                            msg = ws.receive()
+                            if msg.get("bytes") is not None:
+                                ws.send_text(json.dumps({
+                                    "type": "ai_finished", "index": current_idx,
+                                }))
+                                continue
+                            frame = json.loads(msg["text"])
+                            frames.append(frame)
+                            if frame["type"] == "segment_start":
+                                current_idx = frame["index"]
+                            elif frame["type"] == "state" and frame["state"] == "RECORDING" and not sent:
+                                sent = True
+                                for _ in range(12):
+                                    ws.send_bytes(silence_frame)
+                                ws.send_text(json.dumps({
+                                    "type": "record_done", "index": current_idx,
+                                }))
+                            elif frame["type"] == "finished":
+                                break
+
+                    self.assertEqual(calls, [])
+                    self.assertNotIn("asr_partial", [f["type"] for f in frames])
             finally:
                 restore()
 

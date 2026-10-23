@@ -1760,16 +1760,29 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
 
         async def asr_worker() -> None:
             """Transcribe queued chunks without blocking WebSocket receive."""
-            from .live.end_detector import compute_alignment_ratio, tokenize_text
+            from .live.end_detector import compute_alignment_ratio, is_filler_text, tokenize_text
             while True:
                 cur, generation, chunk, audio_ms = await asr_queue.get()
                 try:
                     if generation != record_state["generation"]:
                         continue
+                    # 纯静音块直接跳过：远程 ASR 容易把静音幻听成“嗯嗯嗯”，
+                    # 既污染提词也会拖慢对齐。chunk 末尾用来凑满长度的零填充
+                    # 会拉低 RMS，所以只统计到最后一个有效采样点。
+                    samples = np.frombuffer(chunk, dtype=np.int16)
+                    loud = np.flatnonzero(np.abs(samples.astype(np.int32)) > 40)
+                    if loud.size == 0:
+                        continue
+                    active = samples[: int(loud[-1]) + 1].astype(np.float64)
+                    if float(np.sqrt(np.mean(active ** 2))) < 150:
+                        continue
                     result = await asr.transcribe_chunk(chunk)
                     if generation != record_state["generation"] or not result.text:
                         continue
                     chunk_text = result.text.strip()
+                    # 低音量噪声仍可能让 ASR 输出纯语气词，这类片段直接丢弃。
+                    if is_filler_text(chunk_text):
+                        continue
                     if record_state["transcript"]:
                         record_state["transcript"] += " " + chunk_text
                     else:

@@ -3818,6 +3818,27 @@
   "@yovoice.live.create": {
     "defaultMessage": "建立"
   },
+  "@yovoice.live.importFile": {
+    "defaultMessage": "匯入檔案"
+  },
+  "@yovoice.live.liveRole": {
+    "defaultMessage": "真人演播角色"
+  },
+  "@yovoice.live.liveRoleNone": {
+    "defaultMessage": "無（全部 TTS）"
+  },
+  "@yovoice.live.missingVoices": {
+    "defaultMessage": "缺少音色：{names}。請先在角色庫上傳對應音色，再開始演播。"
+  },
+  "@yovoice.live.blockedByMissing": {
+    "defaultMessage": "缺少音色：{names}，請先在角色庫上傳後再開始演播。"
+  },
+  "@yovoice.live.chapterFiles": {
+    "defaultMessage": "章節檔案"
+  },
+  "@yovoice.live.chapterCount": {
+    "defaultMessage": "共 {count} 章"
+  },
   "@yovoice.live.needScript": {
     "defaultMessage": "請先輸入腳本再建立。"
   },

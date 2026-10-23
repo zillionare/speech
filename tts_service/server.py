@@ -6,6 +6,7 @@ import io
 import json
 import uuid
 import copy
+import subprocess
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -129,6 +130,9 @@ def _discard_live_audio(session: dict, start_index: int) -> None:
         segment.pop("loudness_normalized", None)
         segment["status"] = "pending"
     (session_dir / "final.wav").unlink(missing_ok=True)
+    # 编辑/重录后章节时间戳会失效，连同导出产物一起清掉。
+    for stale in ("final.m4a", "chapters.json", "chapters.cue"):
+        (session_dir / stale).unlink(missing_ok=True)
 
 
 def _merge_live_audio(session: dict) -> Optional[str]:
@@ -172,6 +176,142 @@ def _merge_live_audio(session: dict) -> Optional[str]:
         target.writeframes(merged.tobytes())
     normalize_wav_loudness(output)
     return output.name
+
+
+def _wav_duration_seconds(path: Path) -> float:
+    try:
+        with wave.open(str(path), "rb") as source:
+            rate = source.getframerate() or 1
+            return source.getnframes() / rate
+    except (OSError, EOFError, wave.Error):
+        return 0.0
+
+
+def _live_segment_timeline(session_dir: Path, segments: list[dict]) -> tuple[dict[int, float], float]:
+    """按导出合并顺序（跳过缺音频的段）算出每段起点与总时长。"""
+    starts: dict[int, float] = {}
+    total = 0.0
+    for segment in sorted(segments, key=lambda item: int(item.get("index", 0))):
+        index = int(segment.get("index", 0))
+        filename = segment.get("audio_filename") or f"seg_{index:04d}.wav"
+        starts[index] = total
+        total += _wav_duration_seconds(session_dir / filename)
+    return starts, total
+
+
+def _live_chapter_timings(
+    session_dir: Path, segments: list[dict], chapters: list[dict],
+) -> list[dict]:
+    """把章节的 before_index 换算成合并音频里的起始秒数。"""
+    starts, total = _live_segment_timeline(session_dir, segments)
+    ordered = sorted(segments, key=lambda item: int(item.get("index", 0)))
+    timings: list[dict] = []
+    for chapter in chapters:
+        before = int(chapter.get("before_index", 0))
+        start = total
+        for segment in ordered:
+            index = int(segment.get("index", 0))
+            if index >= before:
+                start = starts.get(index, total)
+                break
+        timings.append({
+            "title": chapter.get("title", ""),
+            "level": int(chapter.get("level", 1)),
+            "before_index": before,
+            "start_seconds": round(start, 3),
+        })
+    return timings
+
+
+def _cue_time(seconds: float) -> str:
+    frames = max(0, int(round(seconds * 75)))
+    minutes, remainder = divmod(frames, 75 * 60)
+    secs, frame = divmod(remainder, 75)
+    return f"{minutes:02d}:{secs:02d}:{frame:02d}"
+
+
+def _ffmetadata_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", " ").replace("=", "\\=").replace(";", "\\;")
+
+
+def _write_chapter_sidecars(session: dict, timings: list[dict], total: float) -> tuple[str, str]:
+    """写出 chapters.json 与 CUE 表，返回两个文件名。"""
+    session_dir = Path(session["dir"])
+    title = session.get("title") or "Live Studio"
+    entries = timings
+    # CUE/章节轨道需要覆盖整段音频：首个章节不在 0 秒时补一个开场章节。
+    if not entries or entries[0]["start_seconds"] > 0.001:
+        entries = [{
+            "title": title, "level": 1, "before_index": 0, "start_seconds": 0.0,
+        }] + entries
+
+    json_path = session_dir / "chapters.json"
+    json_path.write_text(
+        json.dumps({
+            "title": title,
+            "duration_seconds": round(total, 3),
+            "chapters": entries,
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    cues = ["FILE \"final.wav\" WAVE"]
+    for position, entry in enumerate(entries, start=1):
+        cues.append(f"  TRACK {position:02d} AUDIO")
+        cues.append(f"    TITLE \"{entry['title'].replace(chr(34), chr(39))}\"")
+        cues.append(f"    INDEX 01 {_cue_time(entry['start_seconds'])}")
+    cue_path = session_dir / "chapters.cue"
+    cue_path.write_text("\n".join(cues) + "\n", encoding="utf-8")
+    return json_path.name, cue_path.name
+
+
+def _write_chapters_m4a(session: dict, entries: list[dict], total: float) -> Optional[str]:
+    """用 ffmpeg 把合并后的 WAV 转成带章节轨道的 M4A；失败时返回 None。"""
+    session_dir = Path(session["dir"])
+    source = session_dir / "final.wav"
+    if not source.exists() or not entries:
+        return None
+    try:
+        from .engines.base import _FFMPEG_PATH
+    except ImportError:
+        return None
+    if not _FFMPEG_PATH:
+        return None
+
+    metadata_path = session_dir / "chapters.ffmeta"
+    lines = [";FFMETADATA1", f"title={_ffmetadata_escape(session.get('title') or 'Live Studio')}"]
+    for position, entry in enumerate(entries):
+        start = entry["start_seconds"]
+        end = entries[position + 1]["start_seconds"] if position + 1 < len(entries) else total
+        lines.extend([
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={int(round(start * 1000))}",
+            f"END={int(round(end * 1000))}",
+            f"title={_ffmetadata_escape(entry['title'])}",
+        ])
+    metadata_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    target = session_dir / "final.m4a"
+    try:
+        completed = subprocess.run(
+            [
+                _FFMPEG_PATH, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(source), "-i", str(metadata_path),
+                "-map", "0:a", "-map_metadata", "1",
+                "-c:a", "aac", "-b:a", "192k",
+                str(target),
+            ],
+            capture_output=True, timeout=180, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        metadata_path.unlink(missing_ok=True)
+    if completed.returncode != 0 or not target.exists():
+        logger.warning("ffmpeg chapter export failed: %s", completed.stderr[-500:])
+        return None
+    return target.name
 
 
 def _persist_live_session_segments(session: dict) -> None:
@@ -1057,35 +1197,69 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     async def start_live_studio(request: Request) -> dict:
         """Start a live studio session from a tagged dialogue script.
 
-        Parses the script into segments, marks segments whose speaker is in
-        config.voices.live_speakers as LIVE (human), the rest as AI.
+        Parses the script into segments. Segments whose speaker matches the
+        requested live_speakers (or config.voices.live_speakers when omitted)
+        are marked LIVE (human); the rest are AI. TTS speakers are resolved
+        against the voice library case-insensitively — speakers whose voice is
+        missing are flagged so the UI can block playback until it is uploaded.
         Returns a session_id to connect the WebSocket driver.
         """
         body = await request.json()
         text = (body.get("text") or "").strip()
         title = (body.get("title") or "").strip()
+        requested_live = [
+            str(item).strip() for item in (body.get("live_speakers") or []) if str(item).strip()
+        ]
         if not text:
             raise HTTPException(status_code=400, detail="text is required")
 
-        from .engines.base import _parse_tagged_dialogue
-        tagged, is_tagged = _parse_tagged_dialogue(text)
+        from .engines.base import parse_script, strip_script_markdown
+        tagged, chapters, is_tagged = parse_script(text)
         if not is_tagged:
-            # Plain narration -> single AI segment
-            tagged = [{"speaker": None, "text": text}]
+            # Plain narration（可能仍是 Markdown）：去掉注释/标题后作为一段。
+            narration = strip_script_markdown(text)
+            tagged = [{"speaker": None, "text": narration or text}]
+            chapters = []
 
-        live_speakers = set(getattr(config.voices, "live_speakers", []) or [])
+        # 真人演播角色：优先用在新建时选的角色，缺省回退到配置的 live_speakers。
+        live_speakers = requested_live or list(getattr(config.voices, "live_speakers", []) or [])
+        live_lower = {name.lower() for name in live_speakers}
+
+        sample_manager.refresh()
+        missing: list[str] = []
+        missing_lower: set[str] = set()
         segs = []
         for i, seg in enumerate(tagged):
-            speaker = seg.get("speaker") or ""
-            resolved_speaker = speaker or config.voices.default_voice
-            is_live = bool(speaker) and speaker in live_speakers
+            speaker = (seg.get("speaker") or "").strip()
+            is_live = bool(speaker) and speaker.lower() in live_lower
+            if is_live:
+                # 真人演播段：由用户录音，不依赖音色库。
+                resolved_voice = speaker
+                status = "pending"
+                source = "live"
+            else:
+                source = "tts"
+                status = "pending"
+                if speaker:
+                    sample = sample_manager.resolve(speaker)
+                    if sample is not None:
+                        resolved_voice = sample.speaker
+                    else:
+                        # 角色在音色库中不存在：先允许创建，开始演播时由界面拦截。
+                        resolved_voice = ""
+                        status = "missing"
+                        if speaker.lower() not in missing_lower:
+                            missing_lower.add(speaker.lower())
+                            missing.append(speaker)
+                else:
+                    resolved_voice = config.voices.default_voice
             segs.append({
                 "index": i,
                 "text": seg["text"].strip(),
                 "speaker": speaker,
-                "resolved_voice": resolved_speaker,
-                "source": "live" if is_live else "tts",
-                "status": "pending",
+                "resolved_voice": resolved_voice,
+                "source": source,
+                "status": status,
             })
 
         asr_required = bool(getattr(config.asr, "enabled", False)) and any(
@@ -1107,6 +1281,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "session_id": session_id,
             "title": title,
             "segments": segs,
+            "chapters": chapters,
             "cursor": 0,
             "state": "IDLE",
             "dir": str(session_dir),
@@ -1121,6 +1296,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "title": title,
                 "created_at": datetime.now().isoformat(),
                 "segments": segs,
+                "chapters": chapters,
                 "segment_count": len(segs),
                 "first_text": segs[0]["text"][:50] if segs else "",
             }, ensure_ascii=False),
@@ -1130,7 +1306,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "session_id": session_id,
             "title": title,
             "segments": segs,
+            "chapters": chapters,
             "live_speakers": sorted(live_speakers),
+            "missing_voices": missing,
             "asr_required": asr_required,
             "asr": _asr_status(),
         }
@@ -1626,15 +1804,25 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Audio not found")
         if not target.exists():
             raise HTTPException(status_code=404, detail="Audio not found")
-        _ensure_live_preview_normalized(
-            session_id, filename, target, live_studio_sessions, outputs_dir,
-        )
-        download_name = (
-            f"live-studio-{session_id}.wav" if filename == "final.wav" else filename
-        )
+        suffix = target.suffix.lower()
+        if suffix == ".wav":
+            _ensure_live_preview_normalized(
+                session_id, filename, target, live_studio_sessions, outputs_dir,
+            )
+        if filename == "final.wav":
+            download_name = f"live-studio-{session_id}.wav"
+        elif filename == "final.m4a":
+            download_name = f"live-studio-{session_id}.m4a"
+        else:
+            download_name = filename
+        media_type = {
+            ".m4a": "audio/mp4",
+            ".cue": "text/plain; charset=utf-8",
+            ".json": "application/json",
+        }.get(suffix, "audio/wav")
         return FileResponse(
             target,
-            media_type="audio/wav",
+            media_type=media_type,
             filename=download_name if download else None,
         )
 
@@ -1695,6 +1883,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             raise HTTPException(status_code=500, detail=f"无法读取会话元数据: {exc}") from exc
 
         segs = meta.get("segments", [])
+        chapters = meta.get("chapters", [])
         # Keep in-memory session in sync so PATCH/WS can operate after a refresh
         session = live_studio_sessions.get(session_id)
         if session is None:
@@ -1703,6 +1892,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "session_id": session_id,
                 "title": meta.get("title", meta.get("first_text", "")),
                 "segments": segs,
+                "chapters": chapters,
                 "cursor": 0,
                 "state": "FINISHED" if has_final else "IDLE",
                 "dir": str(session_dir),
@@ -1711,6 +1901,27 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             }
             live_studio_sessions[session_id] = session
 
+        # 依赖当前音色库重新解析 TTS 角色的音色：用户补传音色后刷新会话即可开始演播。
+        sample_manager.refresh()
+        missing: list[str] = []
+        missing_lower: set[str] = set()
+        for seg in segs:
+            if seg.get("source", "tts") != "tts":
+                continue
+            speaker = (seg.get("speaker") or "").strip()
+            if not speaker:
+                seg["resolved_voice"] = config.voices.default_voice
+                continue
+            sample = sample_manager.resolve(speaker)
+            if sample is not None:
+                seg["resolved_voice"] = sample.speaker
+                continue
+            seg["resolved_voice"] = ""
+            if speaker.lower() not in missing_lower:
+                missing_lower.add(speaker.lower())
+                missing.append(speaker)
+
+        starts, total_duration = _live_segment_timeline(session_dir, segs)
         response_segments = []
         for seg in segs:
             idx = seg.get("index", 0)
@@ -1721,6 +1932,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             status = seg.get("status", "pending")
             if has_audio:
                 status = "recorded" if source == "live" else "generated"
+            elif source == "tts" and (seg.get("speaker") or "").strip().lower() in missing_lower:
+                status = "missing"
             audio_url = f"/api/live/{session_id}/audio/{filename}" if has_audio else None
             response_segments.append({
                 "index": idx,
@@ -1731,22 +1944,39 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "status": status,
                 "audio_filename": filename if has_audio else None,
                 "audio_url": audio_url,
+                "start_seconds": round(starts.get(idx, 0.0), 3),
             })
 
         has_final = (session_dir / "final.wav").exists()
+        chapters = session.get("chapters") or meta.get("chapters") or []
         return {
             "session_id": session_id,
             "title": session.get("title") or meta.get("title") or meta.get("first_text", ""),
             "created_at": meta.get("created_at", ""),
             "state": session.get("state", "IDLE"),
             "segments": response_segments,
+            "chapters": _live_chapter_timings(session_dir, segs, chapters),
+            "total_seconds": round(total_duration, 3),
+            "missing_voices": missing,
             "has_final": has_final,
             "final_audio_url": f"/api/live/{session_id}/audio/final.wav?download=true" if has_final else None,
+            "m4a_audio_url": (
+                f"/api/live/{session_id}/audio/final.m4a?download=true"
+                if (session_dir / "final.m4a").exists() else None
+            ),
+            "chapters_json_url": (
+                f"/api/live/{session_id}/audio/chapters.json?download=true"
+                if (session_dir / "chapters.json").exists() else None
+            ),
+            "chapters_cue_url": (
+                f"/api/live/{session_id}/audio/chapters.cue?download=true"
+                if (session_dir / "chapters.cue").exists() else None
+            ),
         }
 
     @app.post("/api/live/{session_id}/export")
     def export_live_session(session_id: str) -> dict:
-        """Rebuild and return one merged, loudness-normalized WAV."""
+        """Rebuild merged WAV, plus chapter-marked M4A / CUE / JSON sidecars."""
         session = live_studio_sessions.get(session_id)
         if session is None:
             get_live_session(session_id)
@@ -1757,10 +1987,29 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         filename = _merge_live_audio(session)
         if filename is None:
             raise HTTPException(status_code=409, detail="NO_AUDIO_SEGMENTS")
+
+        session_dir = Path(session["dir"])
+        final_path = session_dir / filename
+        total = _wav_duration_seconds(final_path)
+        chapters = session.get("chapters") or []
+        timings = _live_chapter_timings(session_dir, session["segments"], chapters)
+        chapters_file, cue_file = _write_chapter_sidecars(session, timings, total)
+        m4a_file = _write_chapters_m4a(session, timings, total) if timings else None
+
         return {
             "session_id": session_id,
             "filename": filename,
             "audio_url": f"/api/live/{session_id}/audio/{filename}?download=true",
+            "duration_seconds": round(total, 3),
+            "chapters": timings,
+            "m4a_filename": m4a_file,
+            "m4a_audio_url": (
+                f"/api/live/{session_id}/audio/{m4a_file}?download=true" if m4a_file else None
+            ),
+            "chapters_filename": chapters_file,
+            "chapters_url": f"/api/live/{session_id}/audio/{chapters_file}?download=true",
+            "cue_filename": cue_file,
+            "cue_url": f"/api/live/{session_id}/audio/{cue_file}?download=true",
         }
 
     @app.post("/api/live/{session_id}/prefetch")
@@ -1783,6 +2032,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "session_id": session_id,
                 "title": meta.get("title", meta.get("first_text", "")),
                 "segments": meta.get("segments", []),
+                "chapters": meta.get("chapters", []),
                 "cursor": 0,
                 "state": "FINISHED" if has_final else "IDLE",
                 "dir": str(session_dir),
@@ -1866,6 +2116,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "session_id": session_id,
                 "title": meta.get("title", meta.get("first_text", "")),
                 "segments": meta.get("segments", []),
+                "chapters": meta.get("chapters", []),
                 "cursor": 0,
                 "state": "FINISHED" if has_final else "IDLE",
                 "dir": str(session_dir),

@@ -12,6 +12,15 @@ export interface LiveSegment {
   source: LiveSegmentSource;
   status: LiveSegmentStatus;
   audio_url?: string | null;
+  start_seconds?: number;
+}
+
+// Markdown 的 #/## 标题：作为章节起点，不参与朗读。
+export interface LiveChapter {
+  title: string;
+  level: number;
+  before_index: number;
+  start_seconds?: number;
 }
 
 export interface LiveSession {
@@ -39,15 +48,24 @@ export interface LiveSessionDetail {
   created_at?: string;
   state?: string;
   segments: LiveSegment[];
+  chapters?: LiveChapter[];
+  total_seconds?: number;
+  missing_voices?: string[];
   has_final?: boolean;
   final_audio_url?: string | null;
+  m4a_audio_url?: string | null;
+  chapters_json_url?: string | null;
+  chapters_cue_url?: string | null;
 }
 
 export interface LiveStartResult {
   session_id: string;
   title: string;
   segments: LiveSegment[];
+  chapters?: LiveChapter[];
+  total_seconds?: number;
   live_speakers: string[];
+  missing_voices?: string[];
   asr_required: boolean;
   asr: LiveAsrStatus;
 }
@@ -56,6 +74,14 @@ export interface LiveExportResult {
   session_id: string;
   filename: string;
   audio_url: string;
+  duration_seconds?: number;
+  chapters?: LiveChapter[];
+  m4a_filename?: string | null;
+  m4a_audio_url?: string | null;
+  chapters_filename?: string;
+  chapters_url?: string | null;
+  cue_filename?: string;
+  cue_url?: string | null;
 }
 
 // 后端出错时返回 {detail: "..."}；其余情况按 HTTP 状态码报错。
@@ -69,11 +95,15 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export function startLiveSession(text: string, title: string): Promise<LiveStartResult> {
+export function startLiveSession(
+  text: string,
+  title: string,
+  liveSpeakers: string[] = [],
+): Promise<LiveStartResult> {
   return request<LiveStartResult>('/api/live/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, title }),
+    body: JSON.stringify({ text, title, live_speakers: liveSpeakers }),
   });
 }
 

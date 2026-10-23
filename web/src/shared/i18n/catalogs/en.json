@@ -3818,6 +3818,27 @@
   "@yovoice.live.create": {
     "defaultMessage": "Create"
   },
+  "@yovoice.live.importFile": {
+    "defaultMessage": "Import file"
+  },
+  "@yovoice.live.liveRole": {
+    "defaultMessage": "Live role"
+  },
+  "@yovoice.live.liveRoleNone": {
+    "defaultMessage": "None (all TTS)"
+  },
+  "@yovoice.live.missingVoices": {
+    "defaultMessage": "Missing voices: {names}. Upload them in the voice library before performing."
+  },
+  "@yovoice.live.blockedByMissing": {
+    "defaultMessage": "Missing voices: {names}. Upload them in the voice library before starting."
+  },
+  "@yovoice.live.chapterFiles": {
+    "defaultMessage": "Chapter files"
+  },
+  "@yovoice.live.chapterCount": {
+    "defaultMessage": "{count} chapters"
+  },
   "@yovoice.live.needScript": {
     "defaultMessage": "Enter a script to create a session."
   },

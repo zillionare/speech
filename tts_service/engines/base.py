@@ -21,49 +21,138 @@ from ..models import SpeakerResolution
 
 # Parse lines like: Speaker: text
 _TAGGED_LINE_RE = re.compile(r"^([^:\n]{1,80}):\s*(.+)$")
+# 全角冒号同样常见（中文稿），但正文里的「他说：……」也长得像 tag，
+# 因此只接受已经在半角 tag 里出现过的名字，或很短的、不含标点的名字。
+_TAGGED_LINE_FULL_RE = re.compile(r"^([^：\n]{1,20})：\s*(.+)$")
+_FULL_WIDTH_NAME_MAX = 6
+_FULL_WIDTH_NAME_FORBIDDEN = set("0123456789。，！？；、…—～·“”‘’《》【】()（）")
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_UNCLOSED_COMMENT_RE = re.compile(r"<!--.*$", re.DOTALL)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_CHAPTER_MAX_LEVEL = 2
+
+
+def _strip_markdown_comments(text: str) -> str:
+    """去掉 Markdown/HTML 注释 `<!-- ... -->`（含未闭合的尾部注释）。"""
+    cleaned = _HTML_COMMENT_RE.sub("", text)
+    return _UNCLOSED_COMMENT_RE.sub("", cleaned)
+
+
+def strip_script_markdown(text: str) -> str:
+    """去掉注释与标题行，得到可朗读的纯文本（用于无 speaker 的纯旁白稿）。"""
+    kept = []
+    for raw in _strip_markdown_comments(text).splitlines():
+        line = raw.strip()
+        if not line or _HEADING_RE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _is_full_width_speaker(name: str, known: set[str]) -> bool:
+    if not name or any(char in _FULL_WIDTH_NAME_FORBIDDEN for char in name):
+        return False
+    if name.lower() in known:
+        return True
+    return len(name) <= _FULL_WIDTH_NAME_MAX and " " not in name
+
+
+def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
+    """解析 Markdown 剧本，返回 (段列表, 章节列表, 是否识别出 speaker)。
+
+    规则：
+    - `<!-- ... -->` 注释整段丢弃。
+    - `#`/`##` 标题作为章节标记，不参与朗读；`###` 及更深的标题也跳过朗读，
+      但不计入章节。
+    - 每一行 `Speaker: 台词`（半角或全角冒号）开一个新段；不带 tag 的行是
+      同一段内的续行。空行结束当前段；空行之后没有 tag 的段落继承上一个
+      说话人。第一行正文就没有 tag 时视为纯旁白，返回 ([], [], False)。
+
+    chapters 项：{"title": str, "level": int, "before_index": int}
+    """
+    cleaned = _strip_markdown_comments(text)
+    lines = cleaned.splitlines()
+
+    known_speakers: set[str] = set()
+    for raw in lines:
+        match = _TAGGED_LINE_RE.match(raw.strip())
+        if match:
+            known_speakers.add(match.group(1).strip().lower())
+
+    segments: list[dict] = []
+    chapters: list[dict] = []
+    last_speaker: str | None = None
+    current: dict | None = None
+    after_blank = True
+    first_content = True
+    is_tagged = False
+
+    def flush() -> None:
+        if current and current["lines"]:
+            segments.append({"speaker": current["speaker"], "text": "\n".join(current["lines"])})
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            flush()
+            current = None
+            after_blank = True
+            continue
+
+        heading = _HEADING_RE.match(line)
+        if heading:
+            flush()
+            current = None
+            level = len(heading.group(1))
+            if level <= _CHAPTER_MAX_LEVEL:
+                chapters.append({
+                    "title": heading.group(2).strip(),
+                    "level": level,
+                    "before_index": len(segments),
+                })
+            after_blank = True
+            continue
+
+        match = _TAGGED_LINE_RE.match(line)
+        speaker = None
+        speech = ""
+        if match:
+            speaker = match.group(1).strip()
+            speech = match.group(2).strip()
+        else:
+            full = _TAGGED_LINE_FULL_RE.match(line)
+            if full and _is_full_width_speaker(full.group(1).strip(), known_speakers):
+                speaker = full.group(1).strip()
+                speech = full.group(2).strip()
+
+        if speaker is not None:
+            flush()
+            last_speaker = speaker
+            known_speakers.add(speaker.lower())
+            current = {"speaker": last_speaker, "lines": [speech]}
+            is_tagged = True
+        elif current is not None and not after_blank:
+            # 同一段内的续行，归入当前段。
+            current["lines"].append(line)
+        else:
+            # 新段落里没有 tag 的行：继承上一个说话人。
+            if first_content and last_speaker is None:
+                return [], [], False
+            flush()
+            current = {"speaker": last_speaker, "lines": [line]}
+
+        after_blank = False
+        first_content = False
+
+    flush()
+    return segments, chapters, is_tagged
 
 
 def _parse_tagged_dialogue(text: str) -> tuple[list[dict], bool]:
-    """Parse text in Speaker: text format.
-
-    Returns (segments, is_tagged). Each segment dict has:
-        speaker: str
-        text: str
-    """
-    segments: list[dict] = []
-    current_meta: dict | None = None
-    current_lines: list[str] = []
-
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            if current_meta and current_lines:
-                segments.append({**current_meta, "text": "\n".join(current_lines)})
-                current_meta = None
-                current_lines = []
-            continue
-
-        match = _TAGGED_LINE_RE.match(stripped)
-        if match:
-            if current_meta and current_lines:
-                segments.append({**current_meta, "text": "\n".join(current_lines)})
-
-            speaker = match.group(1).strip()
-            text_part = match.group(2).strip()
-
-            current_meta = {"speaker": speaker}
-            current_lines = [text_part]
-        else:
-            if current_meta:
-                current_lines.append(stripped)
-            else:
-                # First non-empty line is not tagged → not a tagged dialogue
-                return [], False
-
-    if current_meta and current_lines:
-        segments.append({**current_meta, "text": "\n".join(current_lines)})
-
-    return segments, len(segments) > 0
+    """兼容旧调用方：只关心段与是否带 tag。"""
+    segments, _chapters, is_tagged = parse_script(text)
+    return segments, is_tagged
 
 
 def _find_ffmpeg() -> str:

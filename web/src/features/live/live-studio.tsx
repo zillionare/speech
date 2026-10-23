@@ -1,7 +1,8 @@
 // 在线演播页：左侧会话列表、中间分段与编辑、底部状态栏。
 // UI 只负责状态与渲染，帧协议、麦克风采集与 AI 播放都在 live-driver.ts。
-import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Button } from '@astryxdesign/core/Button';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -11,11 +12,21 @@ import { AppDialog } from '../../shared/ui/app-dialog';
 import {
   deleteLiveSession, exportLiveSession, getLiveSession, listLiveSessions, prefetchLiveTts,
   startLiveSession, updateLiveSegment,
-  type LiveAsrStatus, type LiveSegment, type LiveSegmentStatus, type LiveSession,
+  type LiveAsrStatus, type LiveChapter, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
 } from './live-api';
 import { LiveDriver, type LiveDriverCallbacks } from './live-driver';
 
 const PREVIEW_FILENAME = 'live-studio.wav';
+const CHAPTER_FILENAME = 'live-studio.m4a';
+
+function formatTimestamp(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = total % 60;
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${pad(minutes)}:${pad(rest)}`;
+}
 
 function formatDate(value: string): string {
   return value ? value.slice(5, 16).replace('T', ' ') : '';
@@ -29,6 +40,19 @@ function download(url: string, filename: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
+}
+
+// 从脚本里抽出出现过的说话人（忽略大小写去重），供新建时选择“真人演播角色”。
+function extractSpeakers(text: string): string[] {
+  const seen = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^([^:\n]{1,80}):\s*(.+)$/);
+    if (!match) continue;
+    const name = match[1].trim();
+    const key = name.toLowerCase();
+    if (!seen.has(key)) seen.set(key, name);
+  }
+  return [...seen.values()];
 }
 
 export function LiveStudio() {
@@ -55,8 +79,16 @@ export function LiveStudio() {
   const [newText, setNewText] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
+  const [newLiveSpeaker, setNewLiveSpeaker] = useState('');
+  const [missingVoices, setMissingVoices] = useState<string[]>([]);
+  const [chapters, setChapters] = useState<LiveChapter[]>([]);
+  const [totalSeconds, setTotalSeconds] = useState(0);
+  const [playheadSeconds, setPlayheadSeconds] = useState(0);
+  const activeAudioIndexRef = useRef<number | null>(null);
+  const [exportFiles, setExportFiles] = useState<{ cue?: string | null; json?: string | null } | null>(null);
 
   const driverRef = useRef<LiveDriver | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const playbackRef = useRef<HTMLAudioElement>(null);
   const previewRef = useRef<HTMLAudioElement>(null);
   const handlersRef = useRef<LiveDriverCallbacks | null>(null);
@@ -93,6 +125,11 @@ export function LiveStudio() {
       const first = data.segments[0];
       setSessionId(data.session_id);
       setSegments(data.segments);
+      setMissingVoices(data.missing_voices ?? []);
+      setChapters(data.chapters ?? []);
+      setTotalSeconds(data.total_seconds ?? 0);
+      setPlayheadSeconds(0);
+      setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
       setEditText(first ? first.text : '');
       editTextRef.current = first ? first.text : '';
@@ -206,6 +243,12 @@ export function LiveStudio() {
   function clearSession(): void {
     setSessionId(null);
     setSegments([]);
+    setMissingVoices([]);
+    setChapters([]);
+    setTotalSeconds(0);
+    setPlayheadSeconds(0);
+    activeAudioIndexRef.current = null;
+    setExportFiles(null);
     setSelectedIndex(null);
     setEditText('');
     editTextRef.current = '';
@@ -243,12 +286,17 @@ export function LiveStudio() {
     setCreating(true);
     setCreateError('');
     try {
-      const data = await startLiveSession(text, newTitle.trim());
+      const data = await startLiveSession(text, newTitle.trim(), newLiveSpeaker ? [newLiveSpeaker] : []);
       closeDriver();
       stopPreview();
       const first = data.segments[0];
       setSessionId(data.session_id);
       setSegments(data.segments);
+      setMissingVoices(data.missing_voices ?? []);
+      setChapters(data.chapters ?? []);
+      setTotalSeconds(data.total_seconds ?? 0);
+      setPlayheadSeconds(0);
+      setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
       setEditText(first ? first.text : '');
       editTextRef.current = first ? first.text : '';
@@ -260,6 +308,7 @@ export function LiveStudio() {
       setNewOpen(false);
       setNewText('');
       setNewTitle('');
+      setNewLiveSpeaker('');
       setHint(t('@yovoice.live.created', { count: data.segments.length }));
       setHintIsError(false);
       void refreshSessions();
@@ -273,6 +322,7 @@ export function LiveStudio() {
   async function handleStart(): Promise<void> {
     if (!sessionId) return;
     if (runState === 'FINISHED') { setHint(t('@yovoice.live.alreadyFinished')); setHintIsError(true); return; }
+    if (missingVoices.length > 0) { setHint(t('@yovoice.live.blockedByMissing', { names: missingVoices.join('、') })); setHintIsError(true); return; }
     const driver = ensureDriver();
     if (!driver) return;
     // 含真人段时先申请权限，并在用户手势内预热 AudioContext。
@@ -331,7 +381,11 @@ export function LiveStudio() {
     setHintIsError(false);
     try {
       const data = await exportLiveSession(sessionId);
-      download(data.audio_url, PREVIEW_FILENAME);
+      // 优先下载带章节轨道的 M4A；ffmpeg 不可用时退回 WAV。
+      if (data.m4a_audio_url) download(data.m4a_audio_url, CHAPTER_FILENAME);
+      else download(data.audio_url, PREVIEW_FILENAME);
+      setExportFiles({ cue: data.cue_url ?? null, json: data.chapters_url ?? null });
+      setChapters(data.chapters ?? []);
       setHasFinal(true);
       setHint(t('@yovoice.live.exported'));
     } catch (error) {
@@ -364,10 +418,41 @@ export function LiveStudio() {
     }
   }
 
+  // 把详情里的时间轴信息合并进当前状态（不改动本地状态与选中项）。
+  const applyTimeline = useCallback((data: LiveSessionDetail): void => {
+    setTotalSeconds(data.total_seconds ?? 0);
+    setChapters(data.chapters ?? []);
+    if (data.segments) {
+      const starts = new Map(data.segments.map(item => [item.index, item.start_seconds ?? 0] as const));
+      setSegments(list => list.map(item => ({ ...item, start_seconds: starts.get(item.index) ?? item.start_seconds })));
+    }
+  }, []);
+
+  // 演播中每 5 秒刷新一次时间轴，让进度条随音频生成增长。
+  useEffect(() => {
+    if (!sessionId || (runState !== 'AI_SPEAKING' && runState !== 'RECORDING')) return;
+    const timer = window.setInterval(() => {
+      void getLiveSession(sessionId).then(applyTimeline).catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [applyTimeline, sessionId, runState]);
+
+  // 把某个 audio 元素的播放进度换算成时间轴上的绝对秒数。
+  function syncPlayhead(index: number | null, element: HTMLAudioElement | null): void {
+    if (!element || !Number.isFinite(element.currentTime)) return;
+    const base = index === null
+      ? 0
+      : segmentsRef.current.find(item => item.index === index)?.start_seconds ?? 0;
+    setPlayheadSeconds(Math.max(0, base + element.currentTime));
+  }
+
   // 每次渲染刷新回调，驱动始终拿到最新的状态闭包。
   handlersRef.current = {
     onState: state => { setRunState(state); setStarting(false); },
     onSegmentStart: frame => {
+      activeAudioIndexRef.current = frame.index;
+      const base = segmentsRef.current.find(item => item.index === frame.index)?.start_seconds ?? 0;
+      setPlayheadSeconds(base);
       setSegments(list => list.map(item => item.index === frame.index ? { ...item, status: frame.source === 'live' ? 'pending' : 'generating' } : item));
       selectSegment(frame.index, true);
     },
@@ -384,6 +469,7 @@ export function LiveStudio() {
     onFinished: audioUrl => {
       setRunState('FINISHED');
       setHasFinal(!!audioUrl);
+      if (sessionId) void getLiveSession(sessionId).then(applyTimeline).catch(() => undefined);
       setHint(t('@yovoice.live.allDone'));
       setHintIsError(false);
     },
@@ -406,7 +492,17 @@ export function LiveStudio() {
   const asrState = asrStatus.status ?? 'idle';
   const showAsr = !(asrState === 'disabled' || asrState === 'ready' || asrState === 'idle' || (asrStatus.enabled === false && asrState === 'idle'));
   const asrProgress = Math.max(0, Math.min(100, Number(asrStatus.progress ?? 0) * 100));
-  const canStart = !!sessionId && segments.length > 0 && (runState === 'IDLE' || runState === 'ERROR') && !starting;
+  const speakerOptions = useMemo(() => extractSpeakers(newText), [newText]);
+  const chapterGroups = useMemo(() => {
+    const groups = new Map<number, LiveChapter[]>();
+    for (const chapter of chapters) {
+      const list = groups.get(chapter.before_index) ?? [];
+      list.push(chapter);
+      groups.set(chapter.before_index, list);
+    }
+    return groups;
+  }, [chapters]);
+  const canStart = !!sessionId && segments.length > 0 && missingVoices.length === 0 && (runState === 'IDLE' || runState === 'ERROR') && !starting;
   const canExport = !!sessionId && (runState === 'FINISHED' || hasFinal) && !exporting;
   const stateClass = runState === 'AI_SPEAKING' ? 'generated' : runState === 'RECORDING' ? 'recorded' : runState === 'FINISHED' ? 'generated' : runState === 'ERROR' ? 'error' : 'pending';
 
@@ -424,6 +520,14 @@ export function LiveStudio() {
       <Button size="sm" icon={<Download />} label={t('@yovoice.live.export')} data-testid="live-export" isDisabled={!canExport} isLoading={exporting} onClick={() => void handleExport()} />
     </HStack>
 
+    {missingVoices.length > 0 ? <p className="live-warning error" data-testid="live-missing-voices">{t('@yovoice.live.missingVoices', { names: missingVoices.join('、') })}</p> : null}
+
+    {exportFiles && (exportFiles.cue || exportFiles.json) ? <HStack className="live-export-files" gap={2} vAlign="center" wrap="wrap" data-testid="live-chapter-files">
+      <span className="eyebrow">{t('@yovoice.live.chapterFiles')}</span>
+      {exportFiles.cue ? <a href={exportFiles.cue} download="chapters.cue" data-testid="live-download-cue">chapters.cue</a> : null}
+      {exportFiles.json ? <a href={exportFiles.json} download="chapters.json" data-testid="live-download-chapters">chapters.json</a> : null}
+    </HStack> : null}
+
     <HStack className="live-body" gap={0}>
       <VStack className="live-sessions" gap={1}>
         {sessions.length === 0 ? <p className="muted live-empty">{t('@yovoice.live.empty')}</p> : sessions.map(session => (
@@ -437,18 +541,57 @@ export function LiveStudio() {
         ))}
       </VStack>
       <VStack className="live-stage" gap={0}>
+        {chapters.length > 0 && totalSeconds > 0 ? (
+          <VStack className="live-timeline" gap={0} data-testid="live-timeline">
+            <div className="live-timeline-track" data-testid="live-timeline-track">
+              <div
+                className="live-timeline-fill"
+                data-testid="live-timeline-fill"
+                style={{ width: `${Math.min(100, Math.max(0, (playheadSeconds / totalSeconds) * 100))}%` }}
+              />
+              {chapters.map((chapter, position) => {
+                const ratio = Math.min(1, Math.max(0, (chapter.start_seconds ?? 0) / totalSeconds));
+                const alignment = ratio < 0.08 ? 'start' : ratio > 0.92 ? 'end' : 'middle';
+                return (
+                  <div
+                    key={`${chapter.title}-${position}`}
+                    className={`live-timeline-marker ${alignment} level-${chapter.level}`}
+                    style={{ left: `${ratio * 100}%` }}
+                    title={`${chapter.title} · ${formatTimestamp(chapter.start_seconds ?? 0)}`}
+                    data-testid={`live-timeline-marker-${position}`}
+                  >
+                    <span className="live-timeline-tick" />
+                    <span className="live-timeline-label">{chapter.title}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="live-timeline-meta">
+              <span className="eyebrow" data-testid="live-timeline-clock">{formatTimestamp(playheadSeconds)} / {formatTimestamp(totalSeconds)}</span>
+              <span className="eyebrow">{t('@yovoice.live.chapterCount', { count: chapters.length })}</span>
+            </div>
+          </VStack>
+        ) : null}
         <VStack className="live-segments" gap={1}>
           {segments.map(segment => (
-            <HStack key={segment.index} className={`live-seg-row ${segment.index === selectedIndex ? 'selected' : ''}`} gap={2} vAlign="center">
-              <button type="button" className="live-seg-main" data-testid={`live-segment-${segment.index}`} onClick={() => selectSegment(segment.index)}>
-                <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
-                <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
-                <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
-                <span className="seg-text">{segment.text}</span>
-                <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
-              </button>
-              {segment.audio_url ? <audio className="live-seg-audio" controls preload="none" src={segment.audio_url} data-testid={`live-segment-audio-${segment.index}`} /> : null}
-            </HStack>
+            <Fragment key={segment.index}>
+              {(chapterGroups.get(segment.index) ?? []).map((chapter, position) => (
+                <HStack key={`chapter-${position}`} className={`live-chapter level-${chapter.level}`} gap={2} vAlign="center" data-testid={`live-chapter-${segment.index}`}>
+                  <span>{chapter.title}</span>
+                  {chapter.start_seconds != null ? <span className="eyebrow">{formatTimestamp(chapter.start_seconds)}</span> : null}
+                </HStack>
+              ))}
+              <HStack className={`live-seg-row ${segment.index === selectedIndex ? 'selected' : ''}`} gap={2} vAlign="center">
+                <button type="button" className="live-seg-main" data-testid={`live-segment-${segment.index}`} onClick={() => selectSegment(segment.index)}>
+                  <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
+                  <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
+                  <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
+                  <span className="seg-text">{segment.text}</span>
+                  <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
+                </button>
+                {segment.audio_url ? <audio className="live-seg-audio" controls preload="none" src={segment.audio_url} data-testid={`live-segment-audio-${segment.index}`} onTimeUpdate={event => syncPlayhead(segment.index, event.currentTarget)} /> : null}
+              </HStack>
+            </Fragment>
           ))}
         </VStack>
         <VStack className="live-edit" gap={1}>
@@ -475,14 +618,43 @@ export function LiveStudio() {
       {alignment !== null ? <small className="muted live-alignment">{t('@yovoice.live.alignment', { percent: Math.round(alignment * 100) })}</small> : null}
     </VStack>
 
-    <audio ref={playbackRef} hidden />
-    <audio ref={previewRef} hidden />
+    <audio ref={playbackRef} hidden onTimeUpdate={event => syncPlayhead(activeAudioIndexRef.current, event.currentTarget)} />
+    <audio ref={previewRef} hidden onTimeUpdate={event => syncPlayhead(null, event.currentTarget)} />
 
     {newOpen ? <AppDialog title={t('@yovoice.live.newTitle')} busy={creating} error={createError} onClose={() => setNewOpen(false)} actions={<>
       <Button label={t('@yovoice.action.cancel')} isDisabled={creating} onClick={() => setNewOpen(false)} />
       <Button variant="primary" label={t('@yovoice.live.create')} isLoading={creating} isDisabled={!newText.trim()} data-testid="live-create" onClick={() => void handleCreate()} />
     </>}>
       <TextInput label={t('@yovoice.live.titleLabel')} value={newTitle} onChange={setNewTitle} />
+      <HStack gap={2} vAlign="center" wrap="wrap">
+        <Button size="sm" variant="secondary" label={t('@yovoice.live.importFile')} data-testid="live-import" onClick={() => importInputRef.current?.click()} />
+        <input
+          ref={importInputRef}
+          type="file"
+          accept=".txt,.md,.markdown,text/plain"
+          hidden
+          data-testid="live-import-input"
+          onChange={async event => {
+            const file = event.target.files?.[0];
+            event.target.value = '';
+            if (!file) return;
+            const content = await file.text();
+            setNewText(content);
+            if (!newTitle.trim()) setNewTitle(file.name.replace(/\.[^.]+$/, ''));
+          }}
+        />
+        <HStack gap={1} vAlign="center" className="grow">
+          <span className="eyebrow">{t('@yovoice.live.liveRole')}</span>
+          <DropdownMenu
+            hasChevron
+            button={{ size: 'sm', variant: 'secondary', label: newLiveSpeaker || t('@yovoice.live.liveRoleNone') }}
+            items={[
+              { label: t('@yovoice.live.liveRoleNone'), onClick: () => setNewLiveSpeaker('') },
+              ...speakerOptions.map(name => ({ label: name, onClick: () => setNewLiveSpeaker(name) })),
+            ]}
+          />
+        </HStack>
+      </HStack>
       <TextArea label={t('@yovoice.live.scriptLabel')} placeholder={t('@yovoice.live.scriptPlaceholder')} value={newText} onChange={setNewText} />
     </AppDialog> : null}
   </VStack>;

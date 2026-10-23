@@ -56,6 +56,8 @@ export interface LiveDriverCallbacks {
   onMicChange: (active: boolean) => void;
   // AI 播放进度（Web Audio 时钟），用于时间轴走针。
   onPlaybackProgress?: (index: number, offsetSeconds: number) => void;
+  // AI 是否真的在出声（用于禁用抢话按钮：状态先到、音频后到）。
+  onPlaybackActive?: (active: boolean, index: number) => void;
   // 抢话开始/结束（UI 按钮态）。
   onOverlayChange?: (active: boolean, index: number) => void;
   // 服务端已保存一条抢话录音。
@@ -508,6 +510,7 @@ export class LiveDriver {
       gain.disconnect();
       this.stopProgressTimer();
       this.relayProgress(this.playbackIndex, buffer.duration);
+      this.callbacks.current?.onPlaybackActive?.(false, this.playbackIndex);
       this.send({ type: 'ai_finished', index: this.playbackIndex });
     };
     this.playbackSource = source;
@@ -517,10 +520,13 @@ export class LiveDriver {
     source.start(0, offset);
     this.startProgressTimer();
     this.relayProgress(this.playbackIndex, offset);
+    this.callbacks.current?.onPlaybackActive?.(true, this.playbackIndex);
   }
 
   private stopSource(clearBuffer: boolean): void {
     const source = this.playbackSource;
+    const wasPlaying = source !== null;
+    const index = this.playbackIndex;
     this.playbackSource = null;
     if (source) {
       try { source.stop(); } catch { /* 已停止 */ }
@@ -528,6 +534,7 @@ export class LiveDriver {
     }
     if (this.playbackGain) { this.playbackGain.disconnect(); this.playbackGain = null; }
     this.stopProgressTimer();
+    if (wasPlaying) this.callbacks.current?.onPlaybackActive?.(false, index);
     if (clearBuffer) {
       this.playbackBuffer = null;
       this.playbackOffsetBase = 0;
@@ -536,7 +543,13 @@ export class LiveDriver {
   }
 
   private pausePlayback(): void {
-    if (!this.playbackSource) return;
+    if (!this.playbackSource) {
+      if (!this.audio.paused) {
+        this.audio.pause();
+        this.callbacks.current?.onPlaybackActive?.(false, this.playbackIndex);
+      }
+      return;
+    }
     this.playbackOffsetBase = this.currentOffsetSeconds();
     this.stopSource(false);
     this.relayProgress(this.playbackIndex, this.playbackOffsetBase);
@@ -549,7 +562,14 @@ export class LiveDriver {
       return;
     }
     void ctx.resume().catch(() => undefined);
-    if (this.playbackBuffer && !this.playbackSource) this.startSourceAt(this.playbackOffsetBase);
+    if (this.playbackBuffer && !this.playbackSource) {
+      this.startSourceAt(this.playbackOffsetBase);
+    } else if (!this.playbackBuffer && this.audio.src && this.audio.paused) {
+      // 回退 <audio> 路径的续播。
+      void this.audio.play()
+        .then(() => this.callbacks.current?.onPlaybackActive?.(true, this.playbackIndex))
+        .catch(() => undefined);
+    }
   }
 
   private stopPlayback(): void {
@@ -616,13 +636,16 @@ export class LiveDriver {
     const onEnded = () => {
       player.removeEventListener('ended', onEnded);
       URL.revokeObjectURL(url);
+      this.callbacks.current?.onPlaybackActive?.(false, index);
       this.send({ type: 'ai_finished', index });
     };
     player.addEventListener('ended', onEnded);
     if (this.pauseRequested || this.serverState === 'PAUSED') {
       this.callbacks.current?.onHint(this.translate('@yovoice.live.pausedHint'));
     } else {
-      void player.play().catch(() => this.send({ type: 'ai_finished', index }));
+      void player.play()
+        .then(() => this.callbacks.current?.onPlaybackActive?.(true, index))
+        .catch(() => this.send({ type: 'ai_finished', index }));
     }
   }
 

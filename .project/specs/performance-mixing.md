@@ -346,6 +346,14 @@ Bowen: 你先别笑，[pause=0.6] 我还没说完。
   （overlay_start → PCM → overlay_end → overlay_saved → 导出时长 = 延长段 + 停顿 + 次段）；
   `pytest tests/unit tests/int` 241 项、`tests/e2e` 23 项通过；`tsc -b`、`npm run build`、
   `eslint` 通过。
+- 实机验证（pro）：
+  - WebSocket 探针两种顺序均通过：`ai_finished` 在 `overlay_end` 前（服务端暂扣后推进）
+    与之后；导出时长 = `max(段音频, overlay 末尾) + 计划停顿 + 次段`（1.068 / 0.296 / 0.998
+    → 2.494s，误差 <1ms），`total_seconds` 与导出 WAV 一致，overlay 区间能量明显存在。
+  - Playwright（假麦克风、zh-CN）真机点按“抢话”：AI 播报中按钮可用 → 按住后麦克风开启、
+    按钮变“松开结束” → 松开后段落出现“抢话 ×1”徽标；详情 `overlays=[{offset_ms:59,
+    duration_ms:726, duck_db:-12}]`，导出 200。若在音频尚未开始时按下，按钮保持禁用
+    （`onPlaybackActive` 门控）。
 
 ### P1 与规格的差异
 

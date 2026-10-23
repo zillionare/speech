@@ -74,6 +74,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [micActive, setMicActive] = useState(false);
   // 抢话（真重叠）：按住“抢话”时 AI 继续低声说，人声录成 overlay 轨。
   const [interruptActive, setInterruptActive] = useState(false);
+  // AI 是否真的在出声；状态 AI_SPEAKING 会早于音频到达，抢话按钮要以它为准。
+  const [playbackActive, setPlaybackActive] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [starting, setStarting] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -175,6 +177,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setMicActive(false);
       setStarting(false);
       setInterruptActive(false);
+      setPlaybackActive(false);
       if (data.state === 'FINISHED' || data.has_final) {
         setRunState('FINISHED');
         setHint(t('@yovoice.live.sessionFinished'));
@@ -301,6 +304,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     setMicActive(false);
     setHasFinal(false);
     setInterruptActive(false);
+    setPlaybackActive(false);
   }
 
   async function handleDelete(sid: string): Promise<void> {
@@ -349,6 +353,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setAlignment(null);
       setRunState('IDLE');
       setInterruptActive(false);
+      setPlaybackActive(false);
       setNewOpen(false);
       setNewText('');
       setNewTitle('');
@@ -591,7 +596,10 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     onState: state => {
       setRunState(state);
       setStarting(false);
-      if (state !== 'AI_SPEAKING') setInterruptActive(false);
+      if (state !== 'AI_SPEAKING') {
+        setInterruptActive(false);
+        setPlaybackActive(false);
+      }
     },
     onSegmentStart: frame => {
       activeAudioIndexRef.current = frame.index;
@@ -617,6 +625,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     onFinished: audioUrl => {
       setRunState('FINISHED');
       setInterruptActive(false);
+      setPlaybackActive(false);
       setRecordScript(null);
       setHasFinal(!!audioUrl);
       if (sessionId) void getLiveSession(sessionId).then(applyTimeline).catch(() => undefined);
@@ -642,6 +651,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       const base = segmentsRef.current.find(item => item.index === index)?.start_seconds ?? 0;
       setPlayheadSeconds(Math.max(0, base + offsetSeconds));
     },
+    onPlaybackActive: active => setPlaybackActive(active),
     onOverlayChange: active => setInterruptActive(active),
     onOverlaySaved: frame => {
       setSegments(list => list.map(item => item.index === frame.index
@@ -690,13 +700,13 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
         variant={interruptActive ? 'primary' : 'secondary'}
         label={interruptActive ? t('@yovoice.live.interruptActiveButton') : t('@yovoice.live.interrupt')}
         data-testid="live-interrupt"
-        isDisabled={runState !== 'AI_SPEAKING'}
+        isDisabled={runState !== 'AI_SPEAKING' || (!playbackActive && !interruptActive)}
         onPointerDown={event => { event.preventDefault(); handleInterruptStart(); }}
         onPointerUp={handleInterruptEnd}
         onPointerLeave={handleInterruptEnd}
         onPointerCancel={handleInterruptEnd}
       />
-      {runState === 'AI_SPEAKING' ? <span className="eyebrow live-interrupt-tip" data-testid="live-interrupt-tip">{interruptActive ? t('@yovoice.live.interruptActive') : t('@yovoice.live.interruptHold')}</span> : null}
+      {runState === 'AI_SPEAKING' && (playbackActive || interruptActive) ? <span className="eyebrow live-interrupt-tip" data-testid="live-interrupt-tip">{interruptActive ? t('@yovoice.live.interruptActive') : t('@yovoice.live.interruptHold')}</span> : null}
       {runState === 'RECORDING' ? <Button size="sm" icon={<Square />} label={t('@yovoice.live.finishRecording')} data-testid="live-finish-record" onClick={handleFinishRecording} /> : null}
       <Button size="sm" icon={<Volume2 />} label={previewMode ? t('@yovoice.live.previewStop') : t('@yovoice.live.preview')} data-testid="live-preview" isDisabled={!previewMode && !previewable} onClick={handleTogglePreview} />
       <Button size="sm" icon={<Download />} label={t('@yovoice.live.export')} data-testid="live-export" isDisabled={!canExport} isLoading={exporting} onClick={() => void handleExport()} />

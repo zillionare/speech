@@ -354,6 +354,8 @@ Bowen: 你先别笑，[pause=0.6] 我还没说完。
     按钮变“松开结束” → 松开后段落出现“抢话 ×1”徽标；详情 `overlays=[{offset_ms:59,
     duration_ms:726, duck_db:-12}]`，导出 200。若在音频尚未开始时按下，按钮保持禁用
     （`onPlaybackActive` 门控）。
+  - Playwright 暂停/继续：AI 播放中暂停约 1.2s 后继续，演出正常走到 `FINISHED`，导出
+    10.481s（等于两段音频之和，暂停不进入导出），无重复 `ai_finished` 或卡死。
 
 ### P1 与规格的差异
 

@@ -1,7 +1,7 @@
 # 表演力增强：停顿 / 抢话重叠 / 附和 / 音效（设计规格）
 
 > 本文把用户确认的六个决策固化下来，作为实施依据。
-> 代码落点以当前仓库为准；本轮只出规格，不改实现。
+> 代码落点以当前仓库为准；P0 已实施（见 §15），P1–P3 按分期推进。
 
 ## 0. 背景
 
@@ -58,11 +58,12 @@ performance:
     section_ms: 1200
     jitter: 0.12              # ±12%，按 session/project id 固定种子
     max_ms: 1600
+    max_beat_chars: 40        # 单句超过该长度时在逗号处再切
 ```
 
 ### 3.2 规则
 
-- 标点基础值取上表；`。` 前句 >40 字时 ×1.15；≤6 字短句连读 ×0.6；排比/列举 ×0.8。
+- 标点基础值取上表；`。` 前句 >40 字时 ×1.15；≤6 字短句连读 ×0.7；排比/列举 ×0.8（P1）。
 - 换角色：`max(标点值, speaker_change_ms)`，再叠加段落结束值。
 - 人工覆盖优先：`（停顿 1 秒）`、`[pause=0.8]`、`<break time="800ms"/>`；
   解析后从 TTS 文本剔除，只留 pause 事件。
@@ -297,3 +298,30 @@ Bowen: 你先别笑，[pause=0.6] 我还没说完。
 1. 抢话 overlay 的语义：即兴插话（不占剧本段位）——确认？
 2. “AI 继续说”持续到本段结束；人声先停则 AI 恢复原音量——确认？
 3. 附和 v1 先做手工音轨/音效板，自动触发作为后续开关——确认？
+
+## 15. 实施记录
+
+### P0（已完成）
+
+- `tts_service/pause_plan.py`：`split_beats` / `pause_after_text` / `intra_pauses` /
+  `plan_boundary_pauses`，实现标点、句长、换人、风格系数、±jitter、clamp。
+- `config.performance.pauses`（`PauseSettings`），`config.yaml` 已带 natural 默认值；
+  `style: fixed` 时计划值全 0，回退旧的统一 `segment_gap_seconds`。
+- `engines/base.py::generate_single_with_pauses`：按句 `generate_single` → 裁首尾静音
+  （-45dB、保留 30ms）→ 按计划插静音 → 内存拼 WAV；非 WAV 输出最后统一转码。
+  所有引擎的 `generate_dialogue`（含短文本快路径、tagged 段）都走该入口。
+- 演播：`/api/live/start` 写入 `pause_before_ms`；驱动在 `segment_start` 后 sleep；
+  帧内附 `pause_before_ms` / `pause_after_ms`；`_merge_live_audio` 与
+  `_live_segment_timeline` 用同一值插停顿，final.wav 与详情页时间戳一致。
+  编辑台词（PATCH）后重新规划整场停顿。
+- 播客：`PodcastManager` 接受 `pause_settings`；merge 用计划值，`gap_seconds` 作为下限，
+  手动 `pre_pause/post_pause` 继续叠加；单段重生成也按句合成。
+- 验证：`tests/unit/test_pause_plan.py`、离线/演播回归、pro 实机探针；
+  3 句旁白 `segment_count=3`，final 时长 = 各段 + 计划停顿（误差 < 1ms）。
+
+### 与规格的差异 / 后续
+
+- 演播段间停顿目前由**服务端 sleep** 实现（P1 迁到 Web Audio 时钟），客户端只展示。
+- 段落额外停顿、章节暂停、手工 `（停顿 1 秒）` / `<break>` 语法尚未解析（P1/P3）。
+- 首尾静音裁剪阈值是相对峰值 -45dB；若某引擎底噪更高则不裁剪（宁长勿短）。
+- P1 起点：`LiveDriver` 迁 Web Audio + 抢话 duck/overlay + `mixer.py` v1。

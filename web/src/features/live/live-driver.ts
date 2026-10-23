@@ -120,7 +120,10 @@ export class LiveDriver {
     ws.onmessage = (event: MessageEvent) => this.onMessage(event);
     ws.onerror = () => this.callbacks.current?.onHint(this.translate('@yovoice.live.connectError'), true);
     ws.onclose = () => {
-      if (this.serverState !== 'FINISHED') this.callbacks.current?.onHint(this.translate('@yovoice.live.disconnected'));
+      // ERROR 时保留服务端下发的具体错误信息，不要用“连接已断开”覆盖。
+      if (this.serverState !== 'FINISHED' && this.serverState !== 'ERROR') {
+        this.callbacks.current?.onHint(this.translate('@yovoice.live.disconnected'));
+      }
       this.stopMic();
     };
     this.ws = ws;

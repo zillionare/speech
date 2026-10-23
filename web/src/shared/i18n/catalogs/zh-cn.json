@@ -3884,6 +3884,9 @@
   "@yovoice.live.editHint": {
     "defaultMessage": "编辑后会稍作停顿自动同步。"
   },
+  "@yovoice.live.teleprompter": {
+    "defaultMessage": "提词器 · 第 {n} 段"
+  },
   "@yovoice.live.narrator": {
     "defaultMessage": "旁白"
   },

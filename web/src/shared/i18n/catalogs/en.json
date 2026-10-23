@@ -3884,6 +3884,9 @@
   "@yovoice.live.editHint": {
     "defaultMessage": "Edits sync automatically after a short pause."
   },
+  "@yovoice.live.teleprompter": {
+    "defaultMessage": "Teleprompter · Segment {n}"
+  },
   "@yovoice.live.narrator": {
     "defaultMessage": "Narrator"
   },

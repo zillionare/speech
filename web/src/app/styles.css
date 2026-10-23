@@ -1112,13 +1112,15 @@
   .seg-speaker { flex: none; max-width: calc(var(--spacing-8) * 2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
   .seg-tag { flex: none; padding: 0 var(--spacing-2); border-radius: var(--radius-full); background: var(--app-surface); font-size: var(--font-size-xs); }
   .seg-tag.live { background: var(--app-accent); color: var(--app-on-film); }
-  .seg-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seg-text { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; line-height: 1.5; }
   .seg-status { flex: none; padding: 0 var(--spacing-2); border: var(--border-width) solid currentColor; border-radius: var(--radius-full); font-size: var(--font-size-xs); }
   .seg-status.pending, .seg-status.missing { color: var(--app-muted); }
   .seg-status.generating { color: var(--app-accent); }
   .seg-status.generated, .seg-status.recorded { color: var(--color-text-secondary); }
   .seg-status.error { color: var(--color-error); }
   .live-seg-audio { flex: none; width: calc(var(--spacing-8) * 7); }
+  .live-teleprompter { flex: none; max-height: 32vh; overflow-y: auto; padding: var(--spacing-3) var(--spacing-5); border-top: calc(var(--border-width) * 2) solid var(--app-accent); background: var(--app-surface); }
+  .live-teleprompter-text { margin: 0; font-size: var(--font-size-xl); line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
   .live-edit { flex: none; padding: var(--spacing-3) var(--spacing-5); border-top: var(--border-width) solid var(--app-line); }
   .live-status { flex: none; padding: var(--spacing-3) var(--spacing-5); border-top: var(--border-width) solid var(--app-line); background: var(--app-surface); }
   .live-state { flex: none; }

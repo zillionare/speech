@@ -68,6 +68,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [hintIsError, setHintIsError] = useState(false);
   const [asrStatus, setAsrStatus] = useState<LiveAsrStatus>({});
   const [asrPartial, setAsrPartial] = useState('');
+  // 录音段的完整台词：列表里的段落会折叠，这里独立展示，保证真人演播能看全。
+  const [recordScript, setRecordScript] = useState<{ index: number; text: string } | null>(null);
   const [alignment, setAlignment] = useState<number | null>(null);
   const [micActive, setMicActive] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
@@ -138,6 +140,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setHasFinal(!!data.has_final);
       setAsrStatus({});
       setAsrPartial('');
+      setRecordScript(null);
       setAlignment(null);
       setMicActive(false);
       setStarting(false);
@@ -503,7 +506,11 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setSegments(list => list.map(item => item.index === frame.index ? { ...item, status: frame.source === 'live' ? 'pending' : 'generating' } : item));
       selectSegment(frame.index, true);
     },
-    onRecordStart: () => { setAsrPartial(''); setAlignment(null); },
+    onRecordStart: frame => {
+      setRecordScript({ index: frame.index, text: frame.target_text });
+      setAsrPartial('');
+      setAlignment(null);
+    },
     onAsrProgress: status => setAsrStatus(status),
     onAsrPartial: text => setAsrPartial(text),
     onAlignment: ratio => setAlignment(ratio),
@@ -515,6 +522,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     },
     onFinished: audioUrl => {
       setRunState('FINISHED');
+      setRecordScript(null);
       setHasFinal(!!audioUrl);
       if (sessionId) void getLiveSession(sessionId).then(applyTimeline).catch(() => undefined);
       setHint(t('@yovoice.live.allDone'));
@@ -641,6 +649,12 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
             </Fragment>
           ))}
         </VStack>
+        {runState === 'RECORDING' && recordScript ? (
+          <VStack className="live-teleprompter" gap={1} key={recordScript.index} data-testid="live-teleprompter">
+            <span className="eyebrow">{t('@yovoice.live.teleprompter', { n: recordScript.index + 1 })}</span>
+            <p className="live-teleprompter-text">{recordScript.text}</p>
+          </VStack>
+        ) : null}
         <VStack className="live-edit" gap={1}>
           <TextArea size="sm" label={t('@yovoice.live.editLabel')} isLabelHidden placeholder={t('@yovoice.live.selectHint')} value={editText} isDisabled={selectedIndex === null}
             data-testid="live-edit"

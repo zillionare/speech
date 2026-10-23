@@ -3887,6 +3887,9 @@
   "@yovoice.live.teleprompter": {
     "defaultMessage": "提詞器 · 第 {n} 段"
   },
+  "@yovoice.live.sessions": {
+    "defaultMessage": "演播會話 ({count})"
+  },
   "@yovoice.live.narrator": {
     "defaultMessage": "旁白"
   },

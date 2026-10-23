@@ -1,6 +1,7 @@
-// 在线演播页：左侧会话列表、中间分段与编辑、底部状态栏。
+// 在线演播页：中间分段列表（支持就地编辑）、录音提词器与底部状态栏。
+// 会话列表已移到侧栏“在线演播”二级菜单，通过 live-sessions-store 共享。
 // UI 只负责状态与渲染，帧协议、麦克风采集与 AI 播放都在 live-driver.ts。
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
@@ -15,6 +16,7 @@ import {
   type LiveAsrStatus, type LiveChapter, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
 } from './live-api';
 import { LiveDriver, type LiveDriverCallbacks } from './live-driver';
+import { registerLiveSessionActions, setLiveSessions } from './live-sessions-store';
 
 const PREVIEW_FILENAME = 'live-studio.wav';
 const CHAPTER_FILENAME = 'live-studio.m4a';
@@ -26,10 +28,6 @@ function formatTimestamp(seconds: number): string {
   const rest = total % 60;
   const pad = (value: number): string => String(value).padStart(2, '0');
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${pad(minutes)}:${pad(rest)}`;
-}
-
-function formatDate(value: string): string {
-  return value ? value.slice(5, 16).replace('T', ' ') : '';
 }
 
 function download(url: string, filename: string): void {
@@ -62,6 +60,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  // 就地编辑：仅用户点击段落时进入，服务端切段只更新选中项。
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editText, setEditText] = useState('');
   const [runState, setRunState] = useState('IDLE');
   const [hint, setHint] = useState('');
@@ -97,6 +97,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const segmentsRef = useRef<LiveSegment[]>([]);
   const selectedIndexRef = useRef<number | null>(null);
   const editTextRef = useRef('');
+  const editAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const editTimer = useRef<number | null>(null);
   const previewActiveRef = useRef(false);
   const previewQueueRef = useRef<LiveSegment[]>([]);
@@ -106,6 +107,32 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   useEffect(() => { segmentsRef.current = segments; }, [segments]);
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
   useEffect(() => { runStateRef.current = runState; }, [runState]);
+
+  // 侧栏二级菜单共享会话列表；增删与切换仍由本页处理。
+  useEffect(() => { setLiveSessions(sessions, sessionId); }, [sessions, sessionId]);
+  const liveActionsRef = useRef<{ open: (sid: string) => void; remove: (sid: string) => void }>({
+    open: () => undefined,
+    remove: () => undefined,
+  });
+  useEffect(() => registerLiveSessionActions({
+    open: sid => liveActionsRef.current.open(sid),
+    remove: sid => liveActionsRef.current.remove(sid),
+  }), []);
+
+  // 就地编辑：进入编辑时聚焦并把光标放到末尾，内容变化时自动撑高。
+  useEffect(() => {
+    const element = editAreaRef.current;
+    if (!element) return;
+    element.style.height = 'auto';
+    element.style.height = `${element.scrollHeight}px`;
+  }, [editText, editingIndex]);
+  useEffect(() => {
+    if (editingIndex === null) return;
+    const element = editAreaRef.current;
+    if (!element) return;
+    element.focus();
+    element.setSelectionRange(element.value.length, element.value.length);
+  }, [editingIndex]);
 
   const closeDriver = useCallback(() => { driverRef.current?.close(); driverRef.current = null; }, []);
 
@@ -135,6 +162,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setPlayheadSeconds(0);
       setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
+      setEditingIndex(null);
       setEditText(first ? first.text : '');
       editTextRef.current = first ? first.text : '';
       setHasFinal(!!data.has_final);
@@ -191,6 +219,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   function resetFrom(index: number): void {
     setSegments(list => list.map(segment => segment.index >= index ? { ...segment, status: 'pending', audio_url: null } : segment));
     setSelectedIndex(index);
+    setEditingIndex(null);
     const segment = segmentsRef.current.find(item => item.index === index);
     const text = segment ? segment.text : '';
     setEditText(text);
@@ -207,9 +236,11 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     setHintIsError(false);
   }
 
-  // 点击分段：演播中点击其他段即从该段重录，否则只做选中与编辑。
+  // 点击分段：演播中点击其他段即从该段重录，否则选中该段并直接在原位置编辑。
   function selectSegment(index: number, fromServer = false): void {
     if (!fromServer && driving && index !== selectedIndex) { requestRestart(index); return; }
+    // 切换到别的段前先把未同步的编辑写回，避免丢失。
+    if (index !== selectedIndexRef.current) flushEditSync();
     setSelectedIndex(index);
     const segment = segmentsRef.current.find(item => item.index === index);
     const text = segment ? segment.text : '';
@@ -217,6 +248,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     editTextRef.current = text;
     if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
     setAsrPartial('');
+    // 服务端自动切段只做高亮，用户点击才进入编辑。
+    setEditingIndex(fromServer ? null : index);
   }
 
   // 编辑防抖 2 秒后同步，失焦立即同步。
@@ -255,6 +288,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     activeAudioIndexRef.current = null;
     setExportFiles(null);
     setSelectedIndex(null);
+    setEditingIndex(null);
     setEditText('');
     editTextRef.current = '';
     setRunState('IDLE');
@@ -265,8 +299,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     setHasFinal(false);
   }
 
-  async function handleDelete(sid: string, event: ReactMouseEvent<HTMLElement>): Promise<void> {
-    event.stopPropagation();
+  async function handleDelete(sid: string): Promise<void> {
     try {
       await deleteLiveSession(sid);
       const list = await refreshSessions();
@@ -303,6 +336,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setPlayheadSeconds(0);
       setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
+      setEditingIndex(null);
       setEditText(first ? first.text : '');
       editTextRef.current = first ? first.text : '';
       setHasFinal(false);
@@ -323,6 +357,9 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setCreating(false);
     }
   }
+
+  // 侧栏二级菜单通过仓库转发打开/删除操作，始终落到当前页面实例。
+  liveActionsRef.current = { open: sid => void loadSession(sid), remove: sid => void handleDelete(sid) };
 
   async function handleStart(): Promise<void> {
     if (!sessionId) return;
@@ -584,17 +621,6 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     </HStack> : null}
 
     <HStack className="live-body" gap={0}>
-      <VStack className="live-sessions" gap={1}>
-        {sessions.length === 0 ? <p className="muted live-empty">{t('@yovoice.live.empty')}</p> : sessions.map(session => (
-          <HStack key={session.session_id} className={`live-session ${session.session_id === sessionId ? 'active' : ''}`} gap={1} vAlign="center">
-            <button type="button" className="live-session-link" data-testid={`live-session-${session.session_id}`} onClick={() => void loadSession(session.session_id)}>
-              <span className="live-session-title">{session.title || session.first_text || session.session_id}</span>
-              <span className="live-session-meta eyebrow">{formatDate(session.created_at)} · {t('@yovoice.live.segmentCount', { count: session.segment_count })}{session.has_final ? ` · ${t('@yovoice.live.finishedMark')}` : ''}</span>
-            </button>
-            <button type="button" className="live-session-delete" data-testid={`live-session-delete-${session.session_id}`} aria-label={t('@yovoice.action.delete')} onClick={event => void handleDelete(session.session_id, event)}>×</button>
-          </HStack>
-        ))}
-      </VStack>
       <VStack className="live-stage" gap={0}>
         {chapters.length > 0 && totalSeconds > 0 ? (
           <VStack className="live-timeline" gap={0} data-testid="live-timeline">
@@ -636,14 +662,43 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                   {chapter.start_seconds != null ? <span className="eyebrow">{formatTimestamp(chapter.start_seconds)}</span> : null}
                 </HStack>
               ))}
-              <HStack className={`live-seg-row ${segment.index === selectedIndex ? 'selected' : ''}`} gap={2} vAlign="center">
-                <button type="button" className="live-seg-main" data-testid={`live-segment-${segment.index}`} onClick={() => selectSegment(segment.index)}>
-                  <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
-                  <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
-                  <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
-                  <span className="seg-text">{segment.text}</span>
-                  <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
-                </button>
+              <HStack className={`live-seg-row ${segment.index === selectedIndex ? 'selected' : ''} ${segment.index === editingIndex ? 'editing' : ''}`} gap={2} vAlign="center">
+                {segment.index === editingIndex ? (
+                  <HStack className="live-seg-main editing" gap={2} vAlign="start">
+                    <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
+                    <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
+                    <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
+                    <textarea
+                      ref={editAreaRef}
+                      className="seg-edit"
+                      rows={1}
+                      value={editText}
+                      data-testid={`live-seg-edit-${segment.index}`}
+                      onChange={event => { setEditText(event.target.value); scheduleEditSync(event.target.value); }}
+                      onBlur={() => { flushEditSync(); setEditingIndex(null); }}
+                      onKeyDown={event => {
+                        if (event.key === 'Escape') {
+                          const original = segmentsRef.current.find(item => item.index === segment.index)?.text ?? '';
+                          if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
+                          editTextRef.current = original;
+                          setEditText(original);
+                          event.currentTarget.blur();
+                        } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                          event.currentTarget.blur();
+                        }
+                      }}
+                    />
+                    <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
+                  </HStack>
+                ) : (
+                  <button type="button" className="live-seg-main" data-testid={`live-segment-${segment.index}`} onClick={() => selectSegment(segment.index)}>
+                    <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
+                    <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
+                    <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
+                    <span className="seg-text">{segment.text}</span>
+                    <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
+                  </button>
+                )}
                 {segment.audio_url ? <audio className="live-seg-audio" controls preload="none" src={segment.audio_url} data-testid={`live-segment-audio-${segment.index}`} onTimeUpdate={event => syncPlayhead(segment.index, event.currentTarget)} /> : null}
               </HStack>
             </Fragment>
@@ -655,13 +710,6 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
             <p className="live-teleprompter-text">{recordScript.text}</p>
           </VStack>
         ) : null}
-        <VStack className="live-edit" gap={1}>
-          <TextArea size="sm" label={t('@yovoice.live.editLabel')} isLabelHidden placeholder={t('@yovoice.live.selectHint')} value={editText} isDisabled={selectedIndex === null}
-            data-testid="live-edit"
-            onChange={value => { setEditText(value); scheduleEditSync(value); }}
-            onBlur={flushEditSync} />
-          <small className="muted">{selectedIndex === null ? t('@yovoice.live.selectHint') : t('@yovoice.live.editHint')}</small>
-        </VStack>
       </VStack>
     </HStack>
 

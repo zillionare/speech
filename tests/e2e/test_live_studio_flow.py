@@ -434,6 +434,54 @@ class LiveStudioE2ETests(unittest.TestCase):
             self.assertIn("AI_SPEAKING", states)
             self.assertIn("finished", [f["type"] for f in received])
 
+    def test_planned_pauses_are_reported_and_baked_into_segment_audio(self):
+        """Pauses come from the text: reported in frames and baked into WAVs."""
+        import io
+        import wave
+
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            data = client.post("/api/live/start", json={
+                "text": "Bowen: 甲。乙。\nBowen: 丙。",
+            }).json()
+            sid = data["session_id"]
+            self.assertEqual(data["segments"][0]["pause_before_ms"], 0)
+            self.assertGreater(data["segments"][1]["pause_before_ms"], 0)
+
+            frames = []
+            first_audio_url = None
+            current = -1
+            with client.websocket_connect(f"/ws/live/{sid}") as ws:
+                while len(frames) < 40:
+                    msg = ws.receive()
+                    if msg.get("bytes") is not None:
+                        ws.send_text(json.dumps({
+                            "type": "ai_finished", "index": current,
+                        }))
+                        continue
+                    frame = json.loads(msg["text"])
+                    frames.append(frame)
+                    if frame["type"] == "segment_start":
+                        current = frame["index"]
+                    elif frame["type"] == "segment_done" and first_audio_url is None:
+                        first_audio_url = frame["audio_url"]
+                    elif frame["type"] == "finished":
+                        break
+
+            first_audio = client.get(first_audio_url).content
+
+        starts = [f for f in frames if f["type"] == "segment_start"]
+        self.assertEqual(starts[0]["pause_before_ms"], 0)
+        self.assertGreater(starts[1]["pause_before_ms"], 0)
+        self.assertEqual(starts[0]["pause_after_ms"], starts[1]["pause_before_ms"])
+
+        with wave.open(io.BytesIO(first_audio), "rb") as handle:
+            duration = handle.getnframes() / handle.getframerate()
+        # Two beats at 1 s each plus the planned inter-sentence pause.
+        self.assertGreater(duration, 2.1)
+        self.assertLess(duration, 2.6)
+
     def test_manual_restart_from_segment_discards_future_audio(self):
         """A restart command returns to the selected segment."""
         from fastapi.testclient import TestClient

@@ -23,6 +23,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .audio_processing import normalize_wav_loudness
 from .config import TTSProviderProfile, load_config, save_config_to_yaml
+from .engines.base import generate_single_with_pauses
+from .pause_plan import plan_boundary_pauses
 from .models import (
     AppConfigResponse,
     AppConfigUpdateRequest,
@@ -135,11 +137,34 @@ def _discard_live_audio(session: dict, start_index: int) -> None:
         (session_dir / stale).unlink(missing_ok=True)
 
 
+def _segment_pause_ms(segment: dict) -> int:
+    """Planned pause before this segment, clamped to a sane range."""
+    try:
+        value = int(segment.get("pause_before_ms") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(value, 5000))
+
+
+def _ensure_segment_pauses(segments: list[dict], settings, seed) -> None:
+    """Fill ``pause_before_ms`` for sessions created before the pause plan."""
+    if not segments or all("pause_before_ms" in segment for segment in segments):
+        return
+    pauses = plan_boundary_pauses(segments, settings, seed=seed)
+    for segment, pause_ms in zip(segments, pauses):
+        segment.setdefault("pause_before_ms", int(pause_ms))
+
+
 def _merge_live_audio(session: dict) -> Optional[str]:
-    """Loudness-normalize and merge all available segments into one WAV."""
+    """Loudness-normalize and merge all available segments into one WAV.
+
+    The same planned pauses that the driver waited out are inserted here so
+    the exported file matches what the performer heard.
+    """
     session_dir = Path(session["dir"])
     target_rate = 24000
     chunks: list[np.ndarray] = []
+    has_audio = False
     for segment in session["segments"]:
         index = segment.get("index", 0)
         filename = segment.get("audio_filename") or f"seg_{index:04d}.wav"
@@ -163,7 +188,12 @@ def _merge_live_audio(session: dict) -> Optional[str]:
             samples = np.interp(
                 np.linspace(0.0, 1.0, new_length), old_positions, samples,
             )
+        if has_audio:
+            pause_ms = _segment_pause_ms(segment)
+            if pause_ms > 0:
+                chunks.append(np.zeros(int(round(target_rate * pause_ms / 1000)), dtype="<i2"))
         chunks.append(np.clip(samples, -32768, 32767).astype("<i2"))
+        has_audio = True
     if not chunks:
         return None
 
@@ -188,14 +218,27 @@ def _wav_duration_seconds(path: Path) -> float:
 
 
 def _live_segment_timeline(session_dir: Path, segments: list[dict]) -> tuple[dict[int, float], float]:
-    """按导出合并顺序（跳过缺音频的段）算出每段起点与总时长。"""
+    """按导出合并顺序（跳过缺音频的段）算出每段起点与总时长。
+
+    段间停顿与 ``_merge_live_audio`` 保持一致，否则详情页/章节时间戳
+    会比 final.wav 提前。
+    """
     starts: dict[int, float] = {}
     total = 0.0
+    has_audio = False
     for segment in sorted(segments, key=lambda item: int(item.get("index", 0))):
         index = int(segment.get("index", 0))
         filename = segment.get("audio_filename") or f"seg_{index:04d}.wav"
-        starts[index] = total
-        total += _wav_duration_seconds(session_dir / filename)
+        path = session_dir / filename
+        duration = _wav_duration_seconds(path)
+        if path.exists():
+            if has_audio:
+                total += _segment_pause_ms(segment) / 1000.0
+            starts[index] = total
+            has_audio = True
+        else:
+            starts[index] = total
+        total += duration
     return starts, total
 
 
@@ -389,7 +432,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     outputs_dir.mkdir(parents=True, exist_ok=True)
     history: deque[GenerationRecord] = deque(maxlen=config.outputs.history_limit)
     live_speakers_list = list(getattr(config.voices, "live_speakers", []) or [])
-    podcast_manager = PodcastManager(outputs_dir / "podcasts", outputs_dir, live_speakers=live_speakers_list)
+    podcast_manager = PodcastManager(
+        outputs_dir / "podcasts", outputs_dir,
+        live_speakers=live_speakers_list,
+        pause_settings=config.performance.pauses,
+    )
     bgm_dir = outputs_dir / "bgm"
     bgm_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1298,6 +1345,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         session_dir = outputs_dir / "live_studio" / session_id
         session_dir.mkdir(parents=True, exist_ok=True)
 
+        # Text-derived pauses, shared by playback, merge and export.
+        pauses = plan_boundary_pauses(segs, config.performance.pauses, seed=session_id)
+        for seg, pause_ms in zip(segs, pauses):
+            seg["pause_before_ms"] = int(pause_ms)
+
         if not title and segs:
             title = segs[0]["text"].strip()[:30]
         if not title:
@@ -1465,6 +1517,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     session["cursor"] = idx
                     text = seg["text"]
 
+                    pause_ms = _segment_pause_ms(seg) if idx > 0 else 0
+                    next_pause_ms = (
+                        _segment_pause_ms(segs[idx + 1]) if idx + 1 < len(segs) else 0
+                    )
                     await send_json({
                         "type": "segment_start",
                         "index": idx,
@@ -1472,7 +1528,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         "speaker": seg["speaker"],
                         "text": text,
                         "resolved_voice": seg["resolved_voice"],
+                        "pause_before_ms": pause_ms,
+                        "pause_after_ms": next_pause_ms,
                     })
+                    if pause_ms > 0:
+                        # Let the previous line breathe before the next one.
+                        await asyncio.sleep(pause_ms / 1000.0)
 
                     if seg["source"] == "tts":
                         session["state"] = "AI_SPEAKING"
@@ -1490,10 +1551,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                                     loop = asyncio.get_event_loop()
                                     result = await loop.run_in_executor(
                                         None,
-                                        lambda: target_engine.generate_single(
+                                        lambda: generate_single_with_pauses(
+                                            target_engine,
                                             text=text,
                                             voice=seg["resolved_voice"],
                                             output_format="wav",
+                                            pause_settings=config.performance.pauses,
                                         ),
                                     )
                                 except Exception as exc:
@@ -1945,6 +2008,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             }
             live_studio_sessions[session_id] = session
 
+        # 已导出过的旧会话不加停顿，避免时间戳与 final.wav 不一致。
+        if not (session_dir / "final.wav").exists():
+            _ensure_segment_pauses(session["segments"], config.performance.pauses, session_id)
+
         # 依赖当前音色库重新解析 TTS 角色的音色：用户补传音色后刷新会话即可开始演播。
         sample_manager.refresh()
         missing: list[str] = []
@@ -2089,6 +2156,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "prefetch_locks": {},
             }
             live_studio_sessions[session_id] = session
+            _ensure_segment_pauses(
+                session["segments"], config.performance.pauses, session_id,
+            )
 
         body = await request.json()
         engine_name = body.get("engine")
@@ -2110,10 +2180,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         loop = asyncio.get_event_loop()
                         result = await loop.run_in_executor(
                             None,
-                            lambda: target_engine.generate_single(
+                            lambda: generate_single_with_pauses(
+                                target_engine,
                                 text=seg["text"],
                                 voice=seg["resolved_voice"],
                                 output_format="wav",
+                                pause_settings=config.performance.pauses,
                             ),
                         )
                         wav_path.write_bytes(result.audio_bytes)
@@ -2173,6 +2245,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "prefetch_locks": {},
             }
             live_studio_sessions[session_id] = session
+            _ensure_segment_pauses(
+                session["segments"], config.performance.pauses, session_id,
+            )
 
         segs = session["segments"]
         if index < 0 or index >= len(segs):
@@ -2192,6 +2267,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 segs[index].pop("loudness_normalized", None)
                 segs[index]["status"] = "pending"
             segs[index]["text"] = new_text
+            # Text length/punctuation changed the beat that follows, so
+            # re-plan every boundary pause for this session.
+            pauses = plan_boundary_pauses(segs, config.performance.pauses, seed=session_id)
+            for segment, pause_ms in zip(segs, pauses):
+                segment["pause_before_ms"] = int(pause_ms)
             # Persist so the edit survives a refresh
             meta_path = Path(session["dir"]) / "meta.json"
             if meta_path.exists():

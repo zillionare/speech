@@ -74,6 +74,20 @@ asr:
   remote_api_key: '1234'
   remote_model: Qwen3-ASR-0.6B-MLX-8bit
   remote_timeout: 60.0
+performance:
+  pauses:
+    style: natural
+    comma_ms: 160
+    semicolon_ms: 240
+    period_ms: 380
+    question_ms: 440
+    ellipsis_ms: 650
+    paragraph_extra_ms: 200
+    speaker_change_ms: 500
+    section_ms: 1200
+    jitter: 0.12
+    max_ms: 1600
+    max_beat_chars: 40
 pid_file: /tmp/tts_service.pid
 tts_providers:
 - id: qwen

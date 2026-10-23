@@ -26,6 +26,7 @@ from .base import (
     _concatenate_audio_segments,
     _parse_tagged_dialogue,
     _strip_markdown_headings,
+    generate_single_with_pauses,
 )
 
 
@@ -201,7 +202,8 @@ class LocalVibeVoiceEngine(BaseEngine):
             resolved = self.sample_manager.resolve(mapped_voice)
             voice = mapped_voice if resolved else self.config.voices.default_voice
 
-            result = self.generate_single(
+            result = generate_single_with_pauses(
+                self,
                 text=seg["text"],
                 voice=voice,
                 output_format=output_format,

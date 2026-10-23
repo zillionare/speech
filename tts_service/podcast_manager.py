@@ -13,13 +13,16 @@ from typing import List, Optional
 
 import soundfile as sf
 
+from .config import PauseSettings
 from .engines.base import (
     _FFMPEG_PATH,
     _parse_tagged_dialogue,
     _concatenate_audio_segments,
     _generate_silence,
+    generate_single_with_pauses,
 )
 from .models import PodcastProject, PodcastSegment, SegmentSource
+from .pause_plan import plan_boundary_pauses
 from .segmentation import segment_dialogue, segment_long_text
 
 
@@ -49,10 +52,17 @@ def _preprocess_podcast_text(text: str) -> str:
 class PodcastManager:
     """Manage podcast projects with segmented audio generation."""
 
-    def __init__(self, projects_dir: Path, outputs_dir: Path, live_speakers: List[str] = None):
+    def __init__(
+        self,
+        projects_dir: Path,
+        outputs_dir: Path,
+        live_speakers: List[str] = None,
+        pause_settings: Optional[PauseSettings] = None,
+    ):
         self.projects_dir = Path(projects_dir)
         self.outputs_dir = Path(outputs_dir)
         self.live_speakers = set(live_speakers or [])
+        self.pause_settings = pause_settings or PauseSettings()
         self.projects_dir.mkdir(parents=True, exist_ok=True)
 
     # ── CRUD ────────────────────────────────────────────────
@@ -225,10 +235,12 @@ class PodcastManager:
             resolved = sample_manager.resolve_or_default(seg.speaker or sample_manager.default_voice)
 
         try:
-            result = engine.generate_single(
+            result = generate_single_with_pauses(
+                engine,
                 text=seg.text,
                 voice=resolved.speaker,
                 output_format=project.output_format,
+                pause_settings=self.pause_settings,
             )
         except Exception as exc:
             seg.status = "error"
@@ -315,19 +327,34 @@ class PodcastManager:
         project = self._get_or_raise(project_id)
         audio_dir = self._project_audio_dir(project_id)
         audio_parts: list[bytes] = []
+        segs_with_audio: list[PodcastSegment] = []
         for seg in project.segments:
-            if seg.audio_filename:
-                path = audio_dir / seg.audio_filename
-                if path.exists():
-                    audio_parts.append(path.read_bytes())
+            if not seg.audio_filename:
+                continue
+            path = audio_dir / seg.audio_filename
+            if path.exists():
+                segs_with_audio.append(seg)
+                audio_parts.append(path.read_bytes())
         if not audio_parts:
             raise ValueError("No generated audio segments to merge")
 
-        pre_pauses = [seg.pre_pause for seg in project.segments if seg.audio_filename]
-        post_pauses = [seg.post_pause for seg in project.segments if seg.audio_filename]
+        # Planned pauses come from the text; gap_seconds stays a floor so the
+        # project-level gap slider still works as a minimum, and manual
+        # pre/post pauses are added on top (backwards compatible).
+        planned_ms = plan_boundary_pauses(
+            segs_with_audio, self.pause_settings, seed=project_id,
+        )
+        floor_ms = max(0.0, float(project.gap_seconds or 0.0)) * 1000.0
+        pre_pauses: list[float] = []
+        post_pauses: list[float] = []
+        for index, seg in enumerate(segs_with_audio):
+            boundary = 0.0
+            if index > 0:
+                boundary = max(float(planned_ms[index]), floor_ms) / 1000.0
+            pre_pauses.append(boundary + float(seg.pre_pause or 0.0))
+            post_pauses.append(float(seg.post_pause or 0.0))
 
         # If any segment has BGM, process per-segment with BGM
-        segs_with_audio = [seg for seg in project.segments if seg.audio_filename]
         has_bgm = any(
             seg.bgm_filename and bgm_dir and (bgm_dir / seg.bgm_filename).exists()
             for seg in segs_with_audio
@@ -337,13 +364,13 @@ class PodcastManager:
             merged = self._merge_with_bgm(
                 segs_with_audio, audio_parts, project.output_format,
                 pre_pauses=pre_pauses, post_pauses=post_pauses,
-                base_gap=project.gap_seconds, bgm_dir=bgm_dir,
+                base_gap=0.0, bgm_dir=bgm_dir,
             )
         else:
             merged = _concatenate_audio_segments(
                 audio_parts, project.output_format,
                 pre_pauses=pre_pauses, post_pauses=post_pauses,
-                base_gap=project.gap_seconds,
+                base_gap=0.0,
             )
 
         filename = f"{project_id}_merged.{project.output_format}"

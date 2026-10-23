@@ -186,14 +186,19 @@ pid_file: {self.tmpdir / "test.pid"}
                 "live_speakers": [],
             }).json()
             sid = data["session_id"]
+            # The boundary pause comes from the text and is the same value the
+            # driver waits out and the merge inserts, so the timeline includes it.
+            pause_seconds = data["segments"][1]["pause_before_ms"] / 1000.0
             session_dir = self.tmpdir / "outputs" / "live_studio" / sid
             _write_wav(session_dir / "seg_0000.wav", 1.0)
             _write_wav(session_dir / "seg_0001.wav", 2.0)
 
             detail = client.get(f"/api/live/{sid}").json()
 
-        self.assertEqual([s["start_seconds"] for s in detail["segments"]], [0.0, 1.0])
-        self.assertEqual(detail["total_seconds"], 3.0)
+        starts = [s["start_seconds"] for s in detail["segments"]]
+        self.assertEqual(starts[0], 0.0)
+        self.assertAlmostEqual(starts[1], 1.0 + pause_seconds, places=2)
+        self.assertAlmostEqual(detail["total_seconds"], 3.0 + pause_seconds, places=2)
 
 
 if __name__ == "__main__":

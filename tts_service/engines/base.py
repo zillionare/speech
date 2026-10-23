@@ -11,12 +11,14 @@ import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import soundfile as sf
 
+from ..config import PauseSettings
 from ..models import SpeakerResolution
+from ..pause_plan import intra_pauses, split_beats
 
 
 # Parse lines like: Speaker: text
@@ -250,7 +252,8 @@ class BaseEngine(ABC):
 
         # Single segment: delegate directly to avoid concat overhead
         if len(segments) == 1:
-            return self.generate_single(
+            return generate_single_with_pauses(
+                self,
                 text=segments[0].text,
                 voice=segments[0].speaker or preferred_voice,
                 output_format=output_format,
@@ -265,7 +268,8 @@ class BaseEngine(ABC):
 
         for seg in segments:
             mapped_voice = voice_mapping.get(seg.speaker) if voice_mapping and seg.speaker else seg.speaker
-            result = self.generate_single(
+            result = generate_single_with_pauses(
+                self,
                 text=seg.text,
                 voice=mapped_voice or preferred_voice,
                 output_format=output_format,
@@ -330,7 +334,8 @@ class BaseEngine(ABC):
 
             if len(segments) == 1:
                 yield {"type": "progress", "current": 1, "total": 1, "text": segments[0].text[:60]}
-                result = self.generate_single(
+                result = generate_single_with_pauses(
+                    self,
                     text=segments[0].text,
                     voice=segments[0].speaker or preferred_voice,
                     output_format=output_format,
@@ -360,7 +365,8 @@ class BaseEngine(ABC):
                 preview = seg.text[:60] + ("..." if len(seg.text) > 60 else "")
                 yield {"type": "progress", "current": i, "total": len(segments), "text": preview}
                 mapped_voice = voice_mapping.get(seg.speaker) if voice_mapping and seg.speaker else seg.speaker
-                result = self.generate_single(
+                result = generate_single_with_pauses(
+                    self,
                     text=seg.text,
                     voice=mapped_voice or preferred_voice,
                     output_format=output_format,
@@ -535,6 +541,202 @@ def _concatenate_audio_segments(
         subprocess.run(cmd, check=True, capture_output=True)
 
         return output_path.read_bytes()
+
+
+def _engine_pause_settings(engine: Any) -> PauseSettings:
+    """Pause settings configured for *engine* (natural defaults otherwise)."""
+    performance = getattr(getattr(engine, "config", None), "performance", None)
+    pauses = getattr(performance, "pauses", None)
+    return pauses if isinstance(pauses, PauseSettings) else PauseSettings()
+
+
+def _read_wav_float(data: bytes) -> tuple[np.ndarray, int] | None:
+    """Decode WAV bytes to a float32 (frames, channels) array."""
+    try:
+        audio, rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+    except Exception:
+        return None
+    if audio.size == 0 or rate <= 0:
+        return None
+    return audio, int(rate)
+
+
+def _trim_silence_array(
+    audio: np.ndarray,
+    rate: int,
+    threshold_db: float = -45.0,
+    keep_ms: int = 30,
+) -> np.ndarray:
+    """Drop leading/trailing silence but keep a short natural margin.
+
+    Engines pad each sentence with silence; keeping that pad would double up
+    with the planned pause.  The threshold is relative to the clip peak so
+    quiet recordings still trim correctly.  All-silent clips are returned
+    unchanged.
+    """
+    if audio.size == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if peak <= 1e-6:
+        return audio
+    threshold = peak * (10.0 ** (threshold_db / 20.0))
+    envelope = np.max(np.abs(audio), axis=1)
+    loud = np.flatnonzero(envelope >= threshold)
+    if loud.size == 0:
+        return audio
+    keep = int(rate * max(0, keep_ms) / 1000.0)
+    start = max(0, int(loud[0]) - keep)
+    end = min(audio.shape[0], int(loud[-1]) + 1 + keep)
+    if start == 0 and end == audio.shape[0]:
+        return audio
+    return audio[start:end]
+
+
+def _trim_wav_silence(
+    data: bytes,
+    threshold_db: float = -45.0,
+    keep_ms: int = 30,
+) -> bytes:
+    """Trim leading/trailing silence from WAV bytes (non-WAV passthrough)."""
+    parsed = _read_wav_float(data)
+    if parsed is None:
+        return data
+    audio, rate = parsed
+    trimmed = _trim_silence_array(audio, rate, threshold_db, keep_ms)
+    if trimmed.shape == audio.shape:
+        return data
+    buffer = io.BytesIO()
+    sf.write(buffer, trimmed, rate, format="WAV", subtype="PCM_16")
+    return buffer.getvalue()
+
+
+def _resample_array(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    if src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0 or audio.shape[0] < 2:
+        return audio
+    new_length = max(1, int(round(audio.shape[0] * dst_rate / src_rate)))
+    old_positions = np.linspace(0.0, 1.0, audio.shape[0])
+    new_positions = np.linspace(0.0, 1.0, new_length)
+    channels = [np.interp(new_positions, old_positions, audio[:, c]) for c in range(audio.shape[1])]
+    return np.stack(channels, axis=1).astype(np.float32)
+
+
+def _match_channels(audio: np.ndarray, channels: int) -> np.ndarray:
+    if audio.shape[1] == channels:
+        return audio
+    if audio.shape[1] < channels:
+        return np.repeat(audio, channels, axis=1)
+    return np.repeat(audio.mean(axis=1, keepdims=True), channels, axis=1)
+
+
+def _convert_audio_bytes(data: bytes, output_format: str) -> bytes:
+    """Convert WAV bytes to *output_format* with ffmpeg."""
+    if output_format == "wav":
+        return data
+    with tempfile.TemporaryDirectory() as tmpdir:
+        source = Path(tmpdir) / "source.wav"
+        target = Path(tmpdir) / f"target.{output_format}"
+        source.write_bytes(data)
+        subprocess.run(
+            [_FFMPEG_PATH, "-y", "-i", str(source), str(target)],
+            check=True,
+            capture_output=True,
+        )
+        return target.read_bytes()
+
+
+def generate_single_with_pauses(
+    engine: BaseEngine,
+    text: str,
+    voice: Optional[str],
+    output_format: str = "wav",
+    instructions: Optional[str] = None,
+    pause_settings: Optional[PauseSettings] = None,
+) -> GenerationResult:
+    """Synthesize one segment beat-by-beat with planned pauses in between.
+
+    Engines pad a whole paragraph with little or no inter-sentence silence, so
+    a paragraph sounds rushed.  Splitting at sentence boundaries and joining
+    the clips with text-derived pauses gives the delivery room to breathe.
+    A single beat (or ``style == "fixed"``) falls back to one plain call.
+    """
+    settings = pause_settings or _engine_pause_settings(engine)
+    beats = split_beats(text, max_chars=getattr(settings, "max_beat_chars", 40))
+    if len(beats) <= 1 or getattr(settings, "style", "natural") == "fixed":
+        return engine.generate_single(
+            text=text,
+            voice=voice,
+            output_format=output_format,
+            instructions=instructions,
+        )
+
+    audio_parts: list[bytes] = []
+    total_gen_seconds = 0.0
+    all_resolutions: list[SpeakerResolution] = []
+    seen_speakers: set[str] = set()
+    for beat in beats:
+        result = engine.generate_single(
+            text=beat,
+            voice=voice,
+            output_format="wav",
+            instructions=instructions,
+        )
+        audio_parts.append(result.audio_bytes)
+        total_gen_seconds += result.generation_seconds
+        for spk in result.resolved_speakers:
+            if spk.resolved_voice not in seen_speakers:
+                seen_speakers.add(spk.resolved_voice)
+                all_resolutions.append(spk)
+
+    gaps = intra_pauses(beats, settings, seed=voice or text)
+
+    # Assemble in memory so planned pauses stay sample-accurate.
+    parsed = [_read_wav_float(part) for part in audio_parts]
+    if all(item is not None for item in parsed):
+        clips = [item for item in parsed if item is not None]
+        target_rate = clips[0][1]
+        target_channels = max(clip[0].shape[1] for clip in clips)
+        pieces: list[np.ndarray] = []
+        for index, (audio, rate) in enumerate(clips):
+            audio = _match_channels(_trim_silence_array(audio, rate), target_channels)
+            audio = _resample_array(audio, rate, target_rate)
+            if index > 0 and gaps[index] > 0:
+                pieces.append(np.zeros(
+                    (int(round(gaps[index] * target_rate)), target_channels),
+                    dtype=np.float32,
+                ))
+            pieces.append(audio)
+        assembled = np.concatenate(pieces, axis=0)
+        buffer = io.BytesIO()
+        sf.write(buffer, assembled, target_rate, format="WAV", subtype="PCM_16")
+        wav_bytes = buffer.getvalue()
+        duration_seconds = assembled.shape[0] / float(target_rate)
+    else:
+        # Some engine returned something soundfile cannot decode: let ffmpeg
+        # handle the join and still honor the planned pauses.
+        wav_bytes = _concatenate_audio_segments(audio_parts, "wav", gaps=gaps)
+        duration_seconds = sum(
+            beat_duration for beat_duration in (
+                _wav_duration_from_bytes(part) for part in audio_parts
+            )
+        ) + sum(gaps)
+
+    final_audio = _convert_audio_bytes(wav_bytes, output_format)
+    return GenerationResult(
+        audio_bytes=final_audio,
+        output_format=output_format,
+        generation_seconds=total_gen_seconds,
+        duration_seconds=duration_seconds,
+        resolved_speakers=all_resolutions,
+        segment_count=len(beats),
+    )
+
+
+def _wav_duration_from_bytes(data: bytes) -> float:
+    try:
+        info = sf.info(io.BytesIO(data))
+        return info.frames / float(info.samplerate or 1)
+    except Exception:
+        return 0.0
 
 
 def _apply_spatial_jitter(audio: np.ndarray, sr: int) -> np.ndarray:

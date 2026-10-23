@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -149,6 +149,33 @@ class ServerConfig(BaseModel):
     ssl_certfile: Optional[str] = None
 
 
+class PauseSettings(BaseModel):
+    """How long the performer waits between beats, derived from the script.
+
+    Values are milliseconds.  ``style`` scales every pause so a whole project
+    can be made tighter or more laid-back without editing the script.
+    """
+
+    style: Literal["natural", "compact", "relaxed", "fixed"] = "natural"
+    comma_ms: int = 160
+    semicolon_ms: int = 240
+    period_ms: int = 380
+    question_ms: int = 440
+    ellipsis_ms: int = 650
+    paragraph_extra_ms: int = 200
+    speaker_change_ms: int = 500
+    section_ms: int = 1200
+    jitter: float = Field(default=0.12, ge=0.0, le=0.5)
+    max_ms: int = 1600
+    max_beat_chars: int = 40
+
+
+class PerformanceConfig(BaseModel):
+    """Performance features (pauses for now, mixing later)."""
+
+    pauses: PauseSettings = Field(default_factory=PauseSettings)
+
+
 class Config(BaseModel):
     """Application configuration root."""
 
@@ -158,6 +185,7 @@ class Config(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     live: LiveConfig = Field(default_factory=LiveConfig)
     asr: ASRConfigPydantic = Field(default_factory=ASRConfigPydantic)
+    performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     pid_file: str = "/tmp/tts_service.pid"
     tts_providers: list[TTSProviderProfile] = Field(default_factory=list)
     active_tts_provider: str = ""

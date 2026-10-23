@@ -1193,6 +1193,32 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
 
     live_studio_sessions: dict[str, dict] = {}
 
+    def _live_sample(speaker: str):
+        """把剧本角色解析成音色：先按名字查音色库，再查角色库绑定的参考音色。
+
+        角色库里保存的角色名可能与参考音色不同（例如角色 Eve 绑定 Elyn），
+        因此仅查音色库会误报“角色不存在”。
+        """
+        sample = sample_manager.resolve(speaker)
+        if sample is not None:
+            return sample
+        target = speaker.strip().lower()
+        if not target:
+            return None
+        try:
+            # yovoice_backend 在 create_app 末尾创建，路由执行时已就绪。
+            characters = yovoice_backend.characters()
+        except NameError:
+            return None
+        for character in characters:
+            if str(character.get("name") or "").strip().lower() != target:
+                continue
+            settings = character.get("settings") or {}
+            voice_id = str(settings.get("voiceId") or "").strip()
+            if voice_id:
+                return sample_manager.resolve(voice_id)
+        return None
+
     @app.post("/api/live/start")
     async def start_live_studio(request: Request) -> dict:
         """Start a live studio session from a tagged dialogue script.
@@ -1241,11 +1267,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 source = "tts"
                 status = "pending"
                 if speaker:
-                    sample = sample_manager.resolve(speaker)
+                    sample = _live_sample(speaker)
                     if sample is not None:
                         resolved_voice = sample.speaker
                     else:
-                        # 角色在音色库中不存在：先允许创建，开始演播时由界面拦截。
+                        # 角色在音色库与角色库中都找不到：先允许创建，开始演播时由界面拦截。
                         resolved_voice = ""
                         status = "missing"
                         if speaker.lower() not in missing_lower:
@@ -1912,11 +1938,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             if not speaker:
                 seg["resolved_voice"] = config.voices.default_voice
                 continue
-            sample = sample_manager.resolve(speaker)
+            sample = _live_sample(speaker)
             if sample is not None:
                 seg["resolved_voice"] = sample.speaker
+                # 角色/音色是后补的：把之前标记的 missing 恢复成待生成。
+                if seg.get("status") == "missing":
+                    seg["status"] = "pending"
                 continue
             seg["resolved_voice"] = ""
+            if seg.get("status") != "missing":
+                seg["status"] = "missing"
             if speaker.lower() not in missing_lower:
                 missing_lower.add(speaker.lower())
                 missing.append(speaker)

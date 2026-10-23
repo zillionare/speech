@@ -147,6 +147,8 @@ class YovoiceBackend:
         self.live_speakers = list(live_speakers)
         self._preferences = self._load_preferences()
         self._characters: list[dict[str, Any]] = []
+        # 角色试听是临时产物：只留在内存里，关闭编辑器时由界面调用 discardPreview 清理。
+        self._previews: list[dict[str, Any]] = []
         self._ui_state_path = self.preferences_path.with_name("yovoice-ui.json")
         self._load_ui_state()
         self._activity: Optional[dict[str, Any]] = None
@@ -226,6 +228,7 @@ class YovoiceBackend:
         with self._lock:
             activity = dict(self._activity) if self._activity else None
             characters = [dict(item) for item in self._characters]
+            previews = [dict(item) for item in self._previews]
         catalog, installed = self._remote_models()
         state = bridge.build_state(
             projects=self.podcast_manager.list_projects(),
@@ -241,7 +244,13 @@ class YovoiceBackend:
             music_history=self.music_manager.list_generations(),
         )
         state["characters"] = characters
+        state["previews"] = previews
         return state
+
+    def characters(self) -> list[dict[str, Any]]:
+        """角色列表副本：在线演播按角色名查找其绑定的参考音色。"""
+        with self._lock:
+            return [dict(item) for item in self._characters]
 
     def catalog(self) -> list[dict[str, Any]]:
         """界面「模型」页展示用的完整目录（含未安装项）。"""
@@ -710,7 +719,7 @@ class YovoiceBackend:
             raise RpcError("@yovoice.timeline.importDuration")
         return {"id": asset_id, "name": name, "fileName": filename, "duration": duration}
 
-    # 角色：与音色库一样只保留名字与示例文本，不做试听推理。
+    # 角色：只保留名字、示例文本与合成参数；试听用绑定的参考音色实时生成。
     def _rpc_character_save(self, data: Any) -> dict[str, Any]:
         character = dict(data or {})
         if not str(character.get("name") or "").strip():
@@ -722,6 +731,104 @@ class YovoiceBackend:
         self._save_ui_state()
         self.notify()
         return character
+
+    def _rpc_character_preview(self, data: Any) -> str:
+        """异步生成角色试听，返回试听 id；界面通过 state.previews / activity 得知结果。"""
+        character = dict(data or {})
+        name = str(character.get("name") or "").strip()
+        demo_text = str(character.get("demoText") or "").strip()
+        if not name or not demo_text:
+            raise RpcError("@yovoice.error.characterInvalid")
+        settings = character.get("settings") if isinstance(character.get("settings"), dict) else {}
+        with self._lock:
+            if self._activity and self._activity.get("status") == "running":
+                raise RpcError(ERROR_BUSY)
+        preview_id = uuid.uuid4().hex
+        started = bridge.now_iso()
+        self._cancel.clear()
+        self._set_activity(
+            "running", kind="generate", code=bridge.ACTIVITY_GENERATE,
+            projectId=None, total=0, received=0, startedAt=started,
+            modelId=settings.get("modelId"), cueId=None,
+            characterId=character.get("id"), requestId=preview_id,
+            params=None, errorCode=None, errorParams=None,
+        )
+        self.notify()
+        threading.Thread(
+            target=self._run_character_preview,
+            args=(preview_id, character.get("id"), name, dict(settings), demo_text, started),
+            daemon=True,
+        ).start()
+        return preview_id
+
+    def _run_character_preview(
+        self,
+        preview_id: str,
+        character_id: Any,
+        name: str,
+        settings: dict[str, Any],
+        demo_text: str,
+        started: str,
+    ) -> None:
+        voice_id = str(settings.get("voiceId") or "").strip() or None
+        if voice_id and self.sample_manager.resolve(voice_id) is None:
+            voice_id = None
+        try:
+            engine = self.engine_provider()
+            result = engine.generate_single(text=demo_text, voice=voice_id, output_format="wav")
+            if self._cancel.is_set():
+                self._set_activity(
+                    "cancelled", kind="generate", code=bridge.ACTIVITY_CANCELLED,
+                    projectId=None, total=0, received=0, startedAt=started,
+                    modelId=settings.get("modelId"), cueId=None,
+                    characterId=character_id, requestId=preview_id,
+                    params=None, errorCode=None, errorParams=None,
+                )
+                self.notify()
+                return
+            filename = f"character-preview-{preview_id}.wav"
+            target = self.outputs_dir / filename
+            target.write_bytes(result.audio_bytes)
+            preview = {
+                "id": preview_id,
+                "fileName": filename,
+                "duration": audio_duration(target),
+                "settings": settings,
+                "text": demo_text,
+            }
+            with self._lock:
+                self._previews = [item for item in self._previews if item.get("id") != preview_id]
+                self._previews.append(preview)
+            self._set_activity(
+                "completed", kind="generate", code=bridge.ACTIVITY_COMPLETED,
+                projectId=None, total=0, received=0, startedAt=started,
+                modelId=settings.get("modelId"), cueId=None,
+                characterId=character_id, requestId=preview_id,
+                params=None, errorCode=None, errorParams=None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 失败要如实回报给界面
+            logger.exception("角色试听生成失败：%s", name)
+            self._set_activity(
+                "failed", kind="generate", code=bridge.ACTIVITY_FAILED,
+                projectId=None, total=0, received=0, startedAt=started,
+                modelId=settings.get("modelId"), cueId=None,
+                characterId=character_id, requestId=preview_id,
+                params=None, errorCode=bridge.ERROR_GENERATE_FAILED,
+                errorParams={"detail": str(exc)},
+            )
+        self.notify()
+
+    def _rpc_character_discardPreview(self, data: Any) -> bool:
+        preview_id = str((data or {}).get("id") or "").strip()
+        if not preview_id:
+            return True
+        with self._lock:
+            item = next((entry for entry in self._previews if entry.get("id") == preview_id), None)
+            self._previews = [entry for entry in self._previews if entry.get("id") != preview_id]
+        if item is not None:
+            (self.outputs_dir / str(item.get("fileName") or "")).unlink(missing_ok=True)
+            self.notify()
+        return True
 
     def _rpc_character_delete(self, data: Any) -> bool:
         character_id = str((data or {}).get("id") or "")

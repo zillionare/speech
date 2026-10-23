@@ -55,7 +55,7 @@ function extractSpeakers(text: string): string[] {
   return [...seen.values()];
 }
 
-export function LiveStudio() {
+export function LiveStudio({ active = true }: { active?: boolean }) {
   const t = useTranslator();
 
   const [sessions, setSessions] = useState<LiveSession[]>([]);
@@ -99,9 +99,11 @@ export function LiveStudio() {
   const previewActiveRef = useRef(false);
   const previewQueueRef = useRef<LiveSegment[]>([]);
   const previewIndexRef = useRef(0);
+  const runStateRef = useRef('IDLE');
 
   useEffect(() => { segmentsRef.current = segments; }, [segments]);
   useEffect(() => { selectedIndexRef.current = selectedIndex; }, [selectedIndex]);
+  useEffect(() => { runStateRef.current = runState; }, [runState]);
 
   const closeDriver = useCallback(() => { driverRef.current?.close(); driverRef.current = null; }, []);
 
@@ -322,7 +324,14 @@ export function LiveStudio() {
   async function handleStart(): Promise<void> {
     if (!sessionId) return;
     if (runState === 'FINISHED') { setHint(t('@yovoice.live.alreadyFinished')); setHintIsError(true); return; }
-    if (missingVoices.length > 0) { setHint(t('@yovoice.live.blockedByMissing', { names: missingVoices.join('、') })); setHintIsError(true); return; }
+    // 音色/角色可能刚补上：开始前向服务端重新确认一次，避免旧的“缺少音色”挡住演播。
+    const latest = await getLiveSession(sessionId).catch(() => null);
+    const missing = latest ? (latest.missing_voices ?? []) : missingVoices;
+    if (latest) {
+      setMissingVoices(missing);
+      applyTimeline(latest);
+    }
+    if (missing.length > 0) { setHint(t('@yovoice.live.blockedByMissing', { names: missing.join('、') })); setHintIsError(true); return; }
     const driver = ensureDriver();
     if (!driver) return;
     // 含真人段时先申请权限，并在用户手势内预热 AudioContext。
@@ -437,6 +446,44 @@ export function LiveStudio() {
     return () => window.clearInterval(timer);
   }, [applyTimeline, sessionId, runState]);
 
+  // 重新拉取会话：用户刚在角色库/音色库补了音色时，这里能把“缺少音色”及时清掉。
+  const refreshSession = useCallback(async (sid: string): Promise<void> => {
+    try {
+      const data = await getLiveSession(sid);
+      setMissingVoices(data.missing_voices ?? []);
+      setTotalSeconds(data.total_seconds ?? 0);
+      setChapters(data.chapters ?? []);
+      const remote = new Map(data.segments.map(item => [item.index, item] as const));
+      const busy = ['AI_SPEAKING', 'RECORDING', 'PAUSED'].includes(runStateRef.current);
+      setSegments(list => list.map(item => {
+        const next = remote.get(item.index);
+        if (!next) return item;
+        // 演播中只补字段，避免覆盖驱动写入的本地状态；空闲时以服务端为准，但保留正在编辑的文本。
+        return busy
+          ? { ...item, resolved_voice: next.resolved_voice, start_seconds: next.start_seconds }
+          : { ...next, text: item.text };
+      }));
+    } catch {
+      // 刷新失败不影响当前演播，下次进入页面或点击开始演播时会再校验。
+    }
+  }, []);
+
+  // 从角色库/音色库回到在线演播时刷新一次，新建的角色不必重建会话。
+  useEffect(() => {
+    if (!active || !sessionId) return;
+    if (runState === 'AI_SPEAKING' || runState === 'RECORDING' || runState === 'PAUSED') return;
+    void refreshSession(sessionId);
+  }, [active, refreshSession, runState, sessionId]);
+
+  // 窗口重新获得焦点时也刷新一次（在别的标签页补完音色再回来）。
+  useEffect(() => {
+    if (!sessionId) return;
+    const handler = () => { if (document.visibilityState === 'visible') void refreshSession(sessionId); };
+    window.addEventListener('focus', handler);
+    document.addEventListener('visibilitychange', handler);
+    return () => { window.removeEventListener('focus', handler); document.removeEventListener('visibilitychange', handler); };
+  }, [refreshSession, sessionId]);
+
   // 把某个 audio 元素的播放进度换算成时间轴上的绝对秒数。
   function syncPlayhead(index: number | null, element: HTMLAudioElement | null): void {
     if (!element || !Number.isFinite(element.currentTime)) return;
@@ -502,7 +549,7 @@ export function LiveStudio() {
     }
     return groups;
   }, [chapters]);
-  const canStart = !!sessionId && segments.length > 0 && missingVoices.length === 0 && (runState === 'IDLE' || runState === 'ERROR') && !starting;
+  const canStart = !!sessionId && segments.length > 0 && (runState === 'IDLE' || runState === 'ERROR') && !starting;
   const canExport = !!sessionId && (runState === 'FINISHED' || hasFinal) && !exporting;
   const stateClass = runState === 'AI_SPEAKING' ? 'generated' : runState === 'RECORDING' ? 'recorded' : runState === 'FINISHED' ? 'generated' : runState === 'ERROR' ? 'error' : 'pending';
 

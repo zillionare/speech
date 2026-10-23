@@ -467,7 +467,7 @@ export function WorkbenchChrome({ state, catalog, engine, ready, session, error,
               openProject={id => { const item = state.drafts.find(d => d.id === id); if (item) selectDraft(item); }} /></Suspense></PageBoundary>
           </VStack>
           <VStack className="page-panel" gap={0} style={{ display: page === 'live' ? 'flex' : 'none' }}>
-            <PageBoundary name="live"><LiveStudio /></PageBoundary>
+            <PageBoundary name="live"><LiveStudio active={page === 'live'} /></PageBoundary>
           </VStack>
           {(['voices', 'history'] as const).map(destination => <VStack key={destination} id={destination === 'voices' ? 'reference-library-panel' : undefined} className="page-panel" gap={0} style={{ display: page === destination ? 'flex' : 'none' }}><PageBoundary name={destination}>
             <MediaLibrary page={destination} project={draft} controls={destination === 'voices' ? libraryTabs : <HStack gap={2} vAlign="center">

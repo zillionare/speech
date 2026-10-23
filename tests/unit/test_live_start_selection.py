@@ -149,5 +149,65 @@ class LiveStartTests(unittest.TestCase):
             self.assertEqual(seg["resolved_voice"], "Bowen.normal")
 
 
+class LiveCharacterRoleTests(unittest.TestCase):
+    """角色库里的角色名要能映射到它绑定的参考音色。"""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        _write_wav(self.tmpdir / "voices" / "Bowen.wav")
+        self.app = _make_app(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _save_character(self, client, name: str, voice_id: str = "") -> None:
+        response = client.post("/api/yovoice/call", json={
+            "method": "character.save",
+            "data": {
+                "id": f"char-{name.lower()}",
+                "name": name,
+                "demoText": "示例台词",
+                "settings": {"modelId": "test", "voiceId": voice_id},
+            },
+        })
+        self.assertIn("result", response.json())
+
+    def test_character_name_maps_to_bound_voice(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            # 角色 Eve 的名字与参考音色 Bowen 不同，但演播应按角色绑定的音色合成。
+            self._save_character(client, "Eve", "Bowen.normal")
+            response = client.post("/api/live/start", json={
+                "text": "Eve: 你好，这是角色绑定的音色。",
+                "live_speakers": ["Nobody"],
+            })
+            data = response.json()
+            self.assertEqual(data["missing_voices"], [])
+            seg = data["segments"][0]
+            self.assertEqual(seg["status"], "pending")
+            self.assertEqual(seg["resolved_voice"], "Bowen.normal")
+
+            # 会话详情同样要按角色重算，页面刷新后不会退回“缺少音色”。
+            detail = client.get(f"/api/live/{data['session_id']}").json()
+            self.assertEqual(detail["missing_voices"], [])
+            self.assertEqual(detail["segments"][0]["resolved_voice"], "Bowen.normal")
+
+    def test_character_without_voice_is_still_missing(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            self._save_character(client, "Muse")
+            response = client.post("/api/live/start", json={
+                "text": "Muse: 还没有绑定参考音色。",
+                "live_speakers": ["Nobody"],
+            })
+            data = response.json()
+            self.assertEqual(data["missing_voices"], ["Muse"])
+            self.assertEqual(data["segments"][0]["status"], "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -319,9 +319,49 @@ Bowen: 你先别笑，[pause=0.6] 我还没说完。
 - 验证：`tests/unit/test_pause_plan.py`、离线/演播回归、pro 实机探针；
   3 句旁白 `segment_count=3`，final 时长 = 各段 + 计划停顿（误差 < 1ms）。
 
+### P1（已完成）
+
+- `tts_service/mixer.py`（新增）：`build_mix_plan` / `duck_envelope` / `render_mix` /
+  `write_mix_wav`。语音 + 计划停顿 + overlay + duck 的最小闭环：缺失音频跳过且不消耗
+  停顿；overlay 超出段时长时延长有效时长，后续停顿顺延；峰值 >0.999 时整体缩放。
+- 导出与时间轴同源：`_merge_live_audio` 与 `_live_segment_timeline` 都走 `build_mix_plan`，
+  `final.wav`、章节时间戳、详情 `total_seconds` 一致。
+- 服务端抢话协议：`overlay_start` / `overlay_end`，PCM 在 overlay 模式下只进
+  `overlay_state.pcm`，不送 ASR/对齐；结束写 `seg_XXXX_overlay_YY.wav`（16k mono）并回
+  `overlay_saved`（含 `audio_url`），空录音回 `overlay_discarded`。
+  `ai_finished` 在 overlay 未结束前暂存，`overlay_end` 后再返回给驱动，实现“AI 播完等
+  人说完”。pause/restart 会丢弃未完成的 overlay；restart 同时删除从该段起的 overlay 文件。
+- 客户端 `LiveDriver`：
+  - 播放与采集共用同一个 48kHz `AudioContext`；`decodeAudioData` → `AudioBufferSourceNode`
+    → `GainNode`。`onended` 才发 `ai_finished`；暂停时记录 offset，继续时从同一 offset 重建
+    source。进度由 Web Audio 时钟每 100ms 回调 `onPlaybackProgress` 驱动时间轴走针。
+  - 抢话：`canInterrupt` 仅允许 `AI_SPEAKING` 且 AI 正在播；`startOverlay` 上报当前
+    offset、80ms 内 duck 到 -12dB、开麦；`endOverlay`/`abortOverlay` 上报并在 250ms 内恢复。
+    麦克风授权期间松手、麦克风失败都会立刻收尾，避免留下空 overlay 或一直 duck。
+  - `AudioContext` 不可用或解码失败时回退 `<audio>`，抢话按钮自动不可用并提示。
+- UI：控制条新增“抢话”按钮（按住，或快捷键 `T`；`PAUSED`/非 AI 段置灰），抢话时按钮
+  高亮并提示松开；段落显示 `抢话 ×N` 徽标。文案已加到 en / zh-CN / zh-TW。
+- 验证：`tests/unit/test_mixer.py`（9 项：停顿、缺失音频、overlay 延长、duck 包络、
+  渲染电平、PCM16 输出）；`tests/e2e/test_live_studio_flow.py` 新增抢话用例
+  （overlay_start → PCM → overlay_end → overlay_saved → 导出时长 = 延长段 + 停顿 + 次段）；
+  `pytest tests/unit tests/int` 241 项、`tests/e2e` 23 项通过；`tsc -b`、`npm run build`、
+  `eslint` 通过。
+
+### P1 与规格的差异
+
+- 暂停不用 `ctx.suspend()`，而是停掉 `AudioBufferSourceNode` 并记录 offset，继续时按
+  offset 重建 source；效果等价，且不会连带挂起麦克风与其他节点。
+- `preroll_ms` 目前固定发 0：不在 AI 说话期间常开麦克风做 500ms 滚动预滚，避免热麦。
+  抢话从按下瞬间开始录。
+- 松开即结束，暂未实现“静音 500ms 自动结束”；作为 P2 的可选交互。
+- 外放串音无法从软件层彻底解决：UI 已提示戴耳机，`echoCancellation` 保持开启。
+
 ### 与规格的差异 / 后续
 
-- 演播段间停顿目前由**服务端 sleep** 实现（P1 迁到 Web Audio 时钟），客户端只展示。
-- 段落额外停顿、章节暂停、手工 `（停顿 1 秒）` / `<break>` 语法尚未解析（P1/P3）。
+- 演播段间停顿仍由**服务端 sleep** 实现；P1 的 Web Audio 时钟只用于播放进度、暂停 offset
+  与抢话 offset，尚未把停顿调度迁到客户端。
+- 段落额外停顿、章节暂停、手工 `（停顿 1 秒）` / `<break>` 语法尚未解析（P3）。
 - 首尾静音裁剪阈值是相对峰值 -45dB；若某引擎底噪更高则不裁剪（宁长勿短）。
-- P1 起点：`LiveDriver` 迁 Web Audio + 抢话 duck/overlay + `mixer.py` v1。
+- P2 起点：附和音轨（手工板 + 时间轴 + 导出）、自动触发开关。
+- P3 起点：资产库 + `scripts/make_asset_pack.py` + cue 解析 + BGM/氛围实时播放 +
+  soundboard + 导出 ducking。

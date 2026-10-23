@@ -1,8 +1,16 @@
 // 在线演播驱动：与后端 /ws/live/{session_id} 的帧协议，以及麦克风采集。
 // 服务器 → 客户端：JSON 文本帧；audio 帧之后紧接一帧携带完整 WAV 的二进制帧（可能先于 JSON 头到达，需缓冲）。
-// 客户端 → 服务器：控制 JSON 帧；录音期间发送 PCM16 单声道 16kHz 的二进制帧。
+// 客户端 → 服务器：控制 JSON 帧；录音/抢话期间发送 PCM16 单声道 16kHz 的二进制帧。
+// P1：AI 播放与麦克风采集共用同一个 AudioContext（48kHz），播放走 AudioBufferSourceNode；
+// 抢话时 AI 下行 duck 到 -12dB，人声作为 overlay 轨单独送到服务端，导出时再混回本段。
 import type { TranslatorFn } from '@astryxdesign/core/i18n';
 import type { LiveAsrStatus } from './live-api';
+
+const SAMPLE_RATE = 48000;
+const DUCK_DB = -12;
+const DUCK_DOWN_MS = 80;
+const DUCK_UP_MS = 250;
+const PROGRESS_INTERVAL_MS = 100;
 
 export interface LiveSegmentStartFrame {
   index: number;
@@ -25,6 +33,14 @@ export interface LiveSegmentDoneFrame {
   audio_url: string | null;
 }
 
+export interface LiveOverlayFrame {
+  index: number;
+  overlay_id: string;
+  offset_ms: number;
+  duration_ms: number;
+  audio_url?: string;
+}
+
 export interface LiveDriverCallbacks {
   onState: (state: string) => void;
   onSegmentStart: (frame: LiveSegmentStartFrame) => void;
@@ -38,6 +54,12 @@ export interface LiveDriverCallbacks {
   onRestart: (toIndex: number) => void;
   onHint: (message: string, isError?: boolean) => void;
   onMicChange: (active: boolean) => void;
+  // AI 播放进度（Web Audio 时钟），用于时间轴走针。
+  onPlaybackProgress?: (index: number, offsetSeconds: number) => void;
+  // 抢话开始/结束（UI 按钮态）。
+  onOverlayChange?: (active: boolean, index: number) => void;
+  // 服务端已保存一条抢话录音。
+  onOverlaySaved?: (frame: LiveOverlayFrame) => void;
 }
 
 // 服务器下发的 JSON 帧字段（仅列出会用到的）。
@@ -62,6 +84,9 @@ interface LiveFrame {
   status?: string;
   progress?: number;
   error?: string;
+  offset_ms?: number;
+  duration_ms?: number;
+  overlay_id?: string;
 }
 
 export interface LiveDriverOptions {
@@ -78,6 +103,7 @@ export class LiveDriver {
   private currentIndex = -1;
   private micEnabled = false;
   private mediaStream: MediaStream | null = null;
+  // 播放与采集共用的单一 AudioContext（48kHz，采集端再降采样到 16k 上行）。
   private audioCtx: AudioContext | null = null;
   private scriptProcessor: ScriptProcessorNode | null = null;
   private audioWorkletNode: AudioWorkletNode | null = null;
@@ -91,6 +117,23 @@ export class LiveDriver {
   private pendingAudioIndex: number | null = null;
   private micPermissionGranted = false;
   private pauseRequested = false;
+
+  // ── 播放状态（Web Audio 时钟）──
+  private playbackSource: AudioBufferSourceNode | null = null;
+  private playbackGain: GainNode | null = null;
+  private playbackBuffer: AudioBuffer | null = null;
+  private playbackIndex = -1;
+  // 播放起点对应的音频内偏移（秒）；暂停/继续用它续播。
+  private playbackOffsetBase = 0;
+  // ctx.currentTime 与偏移的对应关系：offset = ctx.currentTime - playbackStartedAt + base。
+  private playbackStartedAt = 0;
+  private progressTimer: number | null = null;
+
+  // ── 抢话状态 ──
+  private overlayActive = false;
+  private overlayIndex = -1;
+  private overlayStartedAt = 0;
+
   private readonly sessionId: string;
   private readonly audio: HTMLAudioElement;
   private readonly translate: TranslatorFn;
@@ -111,6 +154,10 @@ export class LiveDriver {
     return !!this.ws && this.ws.readyState === WebSocket.OPEN;
   }
 
+  isOverlayActive(): boolean {
+    return this.overlayActive;
+  }
+
   connect(): void {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${location.host}/ws/live/${this.sessionId}`;
@@ -125,63 +172,151 @@ export class LiveDriver {
         this.callbacks.current?.onHint(this.translate('@yovoice.live.disconnected'));
       }
       this.stopMic();
+      this.stopPlayback();
     };
     this.ws = ws;
   }
 
   close(): void {
+    this.abortOverlay();
     this.stopMic();
+    this.stopPlayback();
     if (this.ws) {
       // 主动关闭时不提示“连接已断开”。
       this.ws.onclose = null;
       this.ws.close();
       this.ws = null;
     }
-    this.audio.pause();
+    const ctx = this.audioCtx;
+    this.audioCtx = null;
+    if (ctx) void ctx.close().catch(() => undefined);
   }
 
   send(frame: Record<string, unknown>): void {
     if (this.isOpen()) this.ws?.send(JSON.stringify(frame));
   }
 
+  // 在用户手势内预热 AudioContext：后续 AI 播放与麦克风采集都复用这个时钟。
+  async prepareAudio(): Promise<void> {
+    const ctx = this.ensureAudioCtx();
+    if (!ctx) return;
+    if (ctx.state !== 'running') await ctx.resume().catch(() => undefined);
+  }
+
   // 请求麦克风权限，并在用户手势内预先创建/恢复 AudioContext，
-  // 这样后续 RECORDING 段无需再等待一次点击即可开始采集。
+  // 这样后续 RECORDING/抢话无需再等待一次点击即可开始采集。
   async requestMicPermission(): Promise<void> {
-    if (this.micPermissionGranted) return;
+    if (this.micPermissionGranted) {
+      await this.prepareAudio();
+      return;
+    }
     if (!window.isSecureContext) throw new Error('not a secure context');
     const probe = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: { ideal: 16000 } } });
     probe.getTracks().forEach(track => track.stop());
     this.micPermissionGranted = true;
-    this.audioCtx = this.audioCtx ?? new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
-    await this.audioCtx.resume();
+    await this.prepareAudio();
   }
 
-  // 暂停/继续：与参考实现一致，暂停时关麦并停住 AI 播放，恢复时续播。
+  // 暂停/继续：暂停时结束抢话、关麦并停住 AI 播放，恢复时从同一偏移续播。
   togglePause(): void {
     if (!this.isOpen()) return;
     const shouldResume = this.serverState === 'PAUSED' || this.pauseRequested;
-    this.pauseRequested = !shouldResume;
     if (shouldResume) {
-      if (this.serverState === 'PAUSED') void this.audio.play().catch(() => undefined);
+      this.pauseRequested = false;
+      this.resumePlayback();
       this.send({ type: 'resume' });
     } else {
+      this.pauseRequested = true;
+      this.abortOverlay();
       this.stopMic();
-      this.audio.pause();
+      this.pausePlayback();
       this.send({ type: 'pause' });
     }
   }
 
-  // 从某段重新开始：停麦、停播后通知服务器。
+  // 从某段重新开始：结束抢话、停麦、停播后通知服务器。
   requestRestart(index: number): void {
     if (!this.isOpen()) return;
+    this.abortOverlay();
     this.stopMic();
-    this.audio.pause();
+    this.stopPlayback();
     this.send({ type: 'restart_from', index });
   }
 
   // 手动结束当前真人段（ASR 未启用或提前说完时使用）。
   sendRecordDone(): void {
     if (this.currentIndex >= 0) this.send({ type: 'record_done', index: this.currentIndex });
+  }
+
+  // ── 抢话（真重叠）──
+
+  canInterrupt(): boolean {
+    return this.isOpen()
+      && this.serverState === 'AI_SPEAKING'
+      && !this.overlayActive
+      && !!this.audioCtx
+      && this.playbackSource !== null
+      && this.playbackIndex >= 0;
+  }
+
+  // 按下抢话：记录 AI 当前偏移、duck AI、开麦并把 PCM 送上 overlay 轨。
+  async startOverlay(): Promise<boolean> {
+    if (!this.canInterrupt()) {
+      if (this.serverState === 'AI_SPEAKING' && !this.overlayActive) {
+        this.callbacks.current?.onHint(this.translate('@yovoice.live.interruptUnavailable'));
+      }
+      return false;
+    }
+    const index = this.playbackIndex;
+    const offsetMs = Math.max(0, Math.round(this.currentOffsetSeconds() * 1000));
+    this.overlayActive = true;
+    this.overlayIndex = index;
+    this.overlayStartedAt = performance.now();
+    this.send({ type: 'overlay_start', index, offset_ms: offsetMs, preroll_ms: 0 });
+    this.duck(true);
+    this.callbacks.current?.onOverlayChange?.(true, index);
+    this.callbacks.current?.onHint(this.translate('@yovoice.live.interruptActive'));
+    await this.startMic();
+    if (!this.overlayActive) {
+      // 用户在授权麦克风期间已经松手，别把麦留在开启状态。
+      this.stopMic();
+      return false;
+    }
+    if (!this.micEnabled) {
+      // 麦克风没起来：立刻收尾，别让服务端留一段空 overlay。
+      this.send({ type: 'overlay_end', index, duration_ms: 0 });
+      this.finishOverlayState();
+      return false;
+    }
+    return true;
+  }
+
+  // 松开抢话：结束 overlay 轨，AI 恢复正常音量；AI 已播完时服务端会在收到后端后推进。
+  endOverlay(): void {
+    if (!this.overlayActive) return;
+    const index = this.overlayIndex;
+    const durationMs = Math.max(0, Math.round(performance.now() - this.overlayStartedAt));
+    this.send({ type: 'overlay_end', index, duration_ms: durationMs });
+    this.finishOverlayState();
+  }
+
+  // 暂停/重开/关闭时静默收尾；服务端在 pause/restart 时也会丢弃 overlay。
+  abortOverlay(): void {
+    if (!this.overlayActive) return;
+    const index = this.overlayIndex;
+    const durationMs = Math.max(0, Math.round(performance.now() - this.overlayStartedAt));
+    this.send({ type: 'overlay_end', index, duration_ms: durationMs });
+    this.finishOverlayState();
+  }
+
+  private finishOverlayState(): void {
+    this.overlayActive = false;
+    const index = this.overlayIndex;
+    this.overlayIndex = -1;
+    this.duck(false);
+    this.callbacks.current?.onOverlayChange?.(false, index);
+    // 抢话结束而服务端还没进入下一段（AI_SPEAKING）时，及时关麦。
+    if (this.serverState !== 'RECORDING') this.stopMic();
   }
 
   private onMessage(event: MessageEvent): void {
@@ -191,7 +326,7 @@ export class LiveDriver {
       if (this.pendingAudioIndex !== null) {
         const index = this.pendingAudioIndex;
         this.pendingAudioIndex = null;
-        this.playAiAudio(index);
+        void this.playAiAudio(index);
       }
       return;
     }
@@ -203,10 +338,13 @@ export class LiveDriver {
       case 'state': {
         const state = frame.state ?? 'IDLE';
         this.serverState = state;
-        this.callbacks.current?.onState(state);
-        // 只有 RECORDING 才开麦，其余状态一律关麦。
         if (state === 'RECORDING') void this.startMic();
         else this.stopMic();
+        if (state === 'PAUSED' || state === 'ERROR' || state === 'IDLE') {
+          // 服务端已丢弃 overlay（pause/restart）或会话结束，客户端保持同步。
+          if (this.overlayActive) this.finishOverlayState();
+        }
+        this.callbacks.current?.onState(state);
         break;
       }
       case 'segment_start': {
@@ -225,7 +363,7 @@ export class LiveDriver {
         if (this.pendingWavBlob) {
           const index = this.pendingAudioIndex;
           this.pendingAudioIndex = null;
-          this.playAiAudio(index);
+          void this.playAiAudio(index);
         }
         break;
       }
@@ -246,7 +384,27 @@ export class LiveDriver {
         const to = frame.to_index ?? 0;
         this.currentIndex = to;
         this.stopMic();
+        this.stopPlayback();
         this.callbacks.current?.onRestart(to);
+        break;
+      }
+      case 'overlay_started': {
+        // 服务端已接受抢话；本地状态在 startOverlay 时已置位。
+        break;
+      }
+      case 'overlay_saved': {
+        this.callbacks.current?.onOverlaySaved?.({
+          index: frame.index ?? 0,
+          overlay_id: frame.overlay_id ?? '',
+          offset_ms: frame.offset_ms ?? 0,
+          duration_ms: frame.duration_ms ?? 0,
+          audio_url: frame.audio_url ?? undefined,
+        });
+        this.callbacks.current?.onHint(this.translate('@yovoice.live.interruptSaved'));
+        break;
+      }
+      case 'overlay_discarded': {
+        this.callbacks.current?.onHint(this.translate('@yovoice.live.interruptDiscarded'));
         break;
       }
       case 'asr_progress':
@@ -269,25 +427,191 @@ export class LiveDriver {
         });
         break;
       case 'finished':
+        this.abortOverlay();
+        this.stopPlayback();
         this.serverState = 'FINISHED';
         this.callbacks.current?.onFinished(frame.audio_url ?? null);
         break;
       case 'error':
+        this.abortOverlay();
         this.stopMic();
+        this.stopPlayback();
         this.serverState = 'ERROR';
         this.callbacks.current?.onError(frame.message ?? '');
         break;
     }
   }
 
-  private playAiAudio(index: number): void {
+  // ── AI 播放（Web Audio，失败时回退 <audio>）──
+
+  private ensureAudioCtx(): AudioContext | null {
+    if (this.audioCtx) return this.audioCtx;
+    const Ctor: typeof AudioContext | undefined = typeof AudioContext !== 'undefined'
+      ? AudioContext
+      : (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      this.audioCtx = new Ctor({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+    } catch {
+      this.audioCtx = new Ctor({ latencyHint: 'interactive' });
+    }
+    return this.audioCtx;
+  }
+
+  private async playAiAudio(index: number): Promise<void> {
     if (!this.pendingWavBlob) return;
-    const blob = new Blob([this.pendingWavBlob], { type: 'audio/wav' });
+    const raw = this.pendingWavBlob;
     this.pendingWavBlob = null;
+    this.stopSource(true);
+    this.playbackIndex = index;
+    this.playbackOffsetBase = 0;
+    const ctx = this.ensureAudioCtx();
+    if (!ctx) { this.playViaElement(index, raw); return; }
+    try {
+      if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);
+      const buffer = await ctx.decodeAudioData(raw.slice(0));
+      // 解码期间可能已切到下一段、重开或被关闭。
+      if (this.playbackIndex !== index) return;
+      this.playbackBuffer = buffer;
+      this.callbacks.current?.onHint(this.translate('@yovoice.live.playing', { n: index + 1 }));
+      if (this.pauseRequested || this.serverState === 'PAUSED') {
+        this.callbacks.current?.onHint(this.translate('@yovoice.live.pausedHint'));
+        this.relayProgress(index, 0);
+        return;
+      }
+      this.startSourceAt(0);
+    } catch (error) {
+      console.warn('Web Audio 解码失败，退回 <audio> 播放', error);
+      this.playbackBuffer = null;
+      this.playViaElement(index, raw);
+    }
+  }
+
+  // 从给定偏移开始播放当前 buffer；替换旧 source 时不会误发 ai_finished。
+  private startSourceAt(offsetSeconds: number): void {
+    const ctx = this.audioCtx;
+    const buffer = this.playbackBuffer;
+    if (!ctx || !buffer) return;
+    this.stopSource(false);
+    const maxOffset = Math.max(0, buffer.duration - 0.01);
+    const offset = Math.min(Math.max(0, offsetSeconds), maxOffset);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = this.overlayActive ? duckGain() : 1;
+    source.connect(gain).connect(ctx.destination);
+    source.onended = () => {
+      if (this.playbackSource !== source) return;
+      this.playbackSource = null;
+      this.playbackGain = null;
+      source.disconnect();
+      gain.disconnect();
+      this.stopProgressTimer();
+      this.relayProgress(this.playbackIndex, buffer.duration);
+      this.send({ type: 'ai_finished', index: this.playbackIndex });
+    };
+    this.playbackSource = source;
+    this.playbackGain = gain;
+    this.playbackOffsetBase = offset;
+    this.playbackStartedAt = ctx.currentTime;
+    source.start(0, offset);
+    this.startProgressTimer();
+    this.relayProgress(this.playbackIndex, offset);
+  }
+
+  private stopSource(clearBuffer: boolean): void {
+    const source = this.playbackSource;
+    this.playbackSource = null;
+    if (source) {
+      try { source.stop(); } catch { /* 已停止 */ }
+      source.disconnect();
+    }
+    if (this.playbackGain) { this.playbackGain.disconnect(); this.playbackGain = null; }
+    this.stopProgressTimer();
+    if (clearBuffer) {
+      this.playbackBuffer = null;
+      this.playbackOffsetBase = 0;
+      this.playbackStartedAt = 0;
+    }
+  }
+
+  private pausePlayback(): void {
+    if (!this.playbackSource) return;
+    this.playbackOffsetBase = this.currentOffsetSeconds();
+    this.stopSource(false);
+    this.relayProgress(this.playbackIndex, this.playbackOffsetBase);
+  }
+
+  private resumePlayback(): void {
+    const ctx = this.ensureAudioCtx();
+    if (!ctx) {
+      void this.audio.play().catch(() => undefined);
+      return;
+    }
+    void ctx.resume().catch(() => undefined);
+    if (this.playbackBuffer && !this.playbackSource) this.startSourceAt(this.playbackOffsetBase);
+  }
+
+  private stopPlayback(): void {
+    this.stopSource(true);
+    this.playbackIndex = -1;
+    this.audio.pause();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+  }
+
+  private currentOffsetSeconds(): number {
+    if (this.playbackSource && this.audioCtx) {
+      return Math.max(0, this.audioCtx.currentTime - this.playbackStartedAt + this.playbackOffsetBase);
+    }
+    return this.playbackOffsetBase;
+  }
+
+  private startProgressTimer(): void {
+    this.stopProgressTimer();
+    this.progressTimer = window.setInterval(() => {
+      if (!this.playbackSource) return;
+      this.relayProgress(this.playbackIndex, this.currentOffsetSeconds());
+    }, PROGRESS_INTERVAL_MS);
+  }
+
+  private stopProgressTimer(): void {
+    if (this.progressTimer !== null) {
+      window.clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+  }
+
+  private relayProgress(index: number, offsetSeconds: number): void {
+    if (index < 0) return;
+    const duration = this.playbackBuffer?.duration;
+    const value = duration ? Math.min(offsetSeconds, duration) : offsetSeconds;
+    this.callbacks.current?.onPlaybackProgress?.(index, Math.max(0, value));
+  }
+
+  // AI 音量：抢话时压低，松开后线性恢复。
+  private duck(active: boolean): void {
+    const target = active ? duckGain() : 1;
+    const gain = this.playbackGain;
+    const ctx = this.audioCtx;
+    if (gain && ctx) {
+      const now = ctx.currentTime;
+      const ramp = (active ? DUCK_DOWN_MS : DUCK_UP_MS) / 1000;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(gain.gain.value, now);
+      gain.gain.linearRampToValueAtTime(target, now + ramp);
+    }
+    // 回退路径没有 GainNode，只能直接改元素音量。
+    this.audio.volume = target;
+  }
+
+  private playViaElement(index: number, raw: ArrayBuffer): void {
+    const blob = new Blob([raw], { type: 'audio/wav' });
     const url = URL.createObjectURL(blob);
     const player = this.audio;
     player.pause();
     player.src = url;
+    player.volume = this.overlayActive ? duckGain() : 1;
     this.callbacks.current?.onHint(this.translate('@yovoice.live.playing', { n: index + 1 }));
     const onEnded = () => {
       player.removeEventListener('ended', onEnded);
@@ -308,20 +632,21 @@ export class LiveDriver {
     if (this.micEnabled) return;
     try {
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, sampleRate: { ideal: 16000 }, echoCancellation: true, noiseSuppression: true },
+        audio: { channelCount: 1, sampleRate: { ideal: SAMPLE_RATE }, echoCancellation: true, noiseSuppression: true },
       });
-      this.audioCtx = this.audioCtx ?? new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
-      await this.audioCtx.resume();
-      this.captureSource = this.audioCtx.createMediaStreamSource(this.mediaStream);
-      this.captureSink = this.audioCtx.createGain();
+      const ctx = this.ensureAudioCtx();
+      if (!ctx) throw new Error('AudioContext unavailable');
+      if (ctx.state !== 'running') await ctx.resume().catch(() => undefined);
+      this.captureSource = ctx.createMediaStreamSource(this.mediaStream);
+      this.captureSink = ctx.createGain();
       this.captureSink.gain.value = 0;
       this.micEnabled = true;
 
-      if (this.audioCtx.audioWorklet && !this.workletUnavailable) {
+      if (ctx.audioWorklet && !this.workletUnavailable) {
         if (!this.audioWorkletReady) {
           try {
             const moduleUrl = this.workletModuleUrl();
-            await this.audioCtx.audioWorklet.addModule(moduleUrl);
+            await ctx.audioWorklet.addModule(moduleUrl);
             URL.revokeObjectURL(moduleUrl);
             this.audioWorkletReady = true;
           } catch (error) {
@@ -331,24 +656,24 @@ export class LiveDriver {
           }
         }
       }
-      if (this.audioCtx.audioWorklet && this.audioWorkletReady) {
-        const node = new AudioWorkletNode(this.audioCtx, 'cap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+      if (ctx.audioWorklet && this.audioWorkletReady) {
+        const node = new AudioWorkletNode(ctx, 'cap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
         node.port.onmessage = (event: MessageEvent) => {
           const data = event.data as { buffer?: ArrayBuffer; sampleRate?: number } | null;
-          if (data?.buffer) this.sendPcm16(new Int16Array(data.buffer), data.sampleRate || (this.audioCtx?.sampleRate ?? 16000));
+          if (data?.buffer) this.sendPcm16(new Int16Array(data.buffer), data.sampleRate || (this.audioCtx?.sampleRate ?? SAMPLE_RATE));
         };
         this.audioWorkletNode = node;
         this.captureSource.connect(node);
-        node.connect(this.captureSink).connect(this.audioCtx.destination);
+        node.connect(this.captureSink).connect(ctx.destination);
       } else {
-        const processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
         processor.onaudioprocess = (event: AudioProcessingEvent) => {
           if (!this.micEnabled) return;
-          this.sendFloatPcm(event.inputBuffer.getChannelData(0), this.audioCtx?.sampleRate ?? 16000);
+          this.sendFloatPcm(event.inputBuffer.getChannelData(0), this.audioCtx?.sampleRate ?? SAMPLE_RATE);
         };
         this.scriptProcessor = processor;
         this.captureSource.connect(processor);
-        processor.connect(this.captureSink).connect(this.audioCtx.destination);
+        processor.connect(this.captureSink).connect(ctx.destination);
       }
       this.callbacks.current?.onMicChange(true);
       this.callbacks.current?.onHint(this.translate('@yovoice.live.micOn'));
@@ -422,4 +747,9 @@ export class LiveDriver {
     }
     return result;
   }
+}
+
+// -12dB ≈ 0.251；单独抽出来，duck 包络与回退播放共用。
+function duckGain(): number {
+  return Math.pow(10, DUCK_DB / 20);
 }

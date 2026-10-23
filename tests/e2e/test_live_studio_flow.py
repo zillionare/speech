@@ -482,6 +482,85 @@ class LiveStudioE2ETests(unittest.TestCase):
         self.assertGreater(duration, 2.1)
         self.assertLess(duration, 2.6)
 
+    def test_human_overlay_is_saved_ducked_and_baked_into_export(self):
+        """抢话：AI 继续播放时人声单独存 overlay，导出时混回本段并延长时长。"""
+        import io
+        import wave
+
+        import numpy as np
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            data = client.post("/api/live/start", json={
+                "text": "Bowen: 甲。\nBowen: 乙。",
+            }).json()
+            sid = data["session_id"]
+            pause_ms = data["segments"][1]["pause_before_ms"]
+            self.assertGreater(pause_ms, 0)
+
+            # 0.5s 440Hz 人声替代：16k mono PCM16。
+            t = np.arange(8000, dtype=np.float32) / 16000.0
+            tone = (np.sin(2 * np.pi * 440 * t) * 0.3 * 32767).astype(np.int16)
+
+            frames = []
+            overlay_saved = None
+            current = -1
+            with client.websocket_connect(f"/ws/live/{sid}") as ws:
+                while len(frames) < 60:
+                    msg = ws.receive()
+                    if msg.get("bytes") is not None:
+                        # 每个 AI 段的二进制 WAV：第一段先抢话，再上报播完。
+                        if current == 0 and overlay_saved is None:
+                            ws.send_text(json.dumps({
+                                "type": "overlay_start", "index": 0,
+                                "offset_ms": 700, "preroll_ms": 0,
+                            }))
+                            ws.send_bytes(tone.tobytes())
+                            ws.send_text(json.dumps({
+                                "type": "overlay_end", "index": 0, "duration_ms": 500,
+                            }))
+                            # AI 播完但人还在说：服务端会等 overlay_end 后再推进。
+                            ws.send_text(json.dumps({"type": "ai_finished", "index": 0}))
+                        elif current >= 0:
+                            ws.send_text(json.dumps({"type": "ai_finished", "index": current}))
+                        continue
+                    frame = json.loads(msg["text"])
+                    frames.append(frame)
+                    if frame["type"] == "segment_start":
+                        current = frame["index"]
+                    elif frame["type"] == "audio":
+                        current = frame["index"]
+                    elif frame["type"] == "overlay_saved":
+                        overlay_saved = frame
+                    elif frame["type"] == "finished":
+                        break
+
+            self.assertIsNotNone(overlay_saved)
+            self.assertEqual(overlay_saved["index"], 0)
+            self.assertEqual(overlay_saved["offset_ms"], 700)
+            self.assertGreaterEqual(overlay_saved["duration_ms"], 480)
+            self.assertLessEqual(overlay_saved["duration_ms"], 520)
+            overlay_audio = client.get(overlay_saved["audio_url"])
+            self.assertEqual(overlay_audio.status_code, 200)
+            self.assertIn("audio/wav", overlay_audio.headers["content-type"])
+
+            detail = client.get(f"/api/live/{sid}").json()
+            overlays = detail["segments"][0]["overlays"]
+            self.assertEqual(len(overlays), 1)
+            self.assertAlmostEqual(float(overlays[0]["duck_db"]), -12.0)
+            self.assertEqual(overlays[0]["offset_ms"], 700)
+
+            exported = client.post(f"/api/live/{sid}/export")
+            self.assertEqual(exported.status_code, 200)
+            final = client.get(exported.json()["audio_url"]).content
+
+        with wave.open(io.BytesIO(final), "rb") as handle:
+            duration = handle.getnframes() / handle.getframerate()
+        # 段 0 被 overlay 延长到约 1.2s，段 1 为 1.0s，中间保留计划停顿。
+        expected = 1.2 + pause_ms / 1000.0 + 1.0
+        self.assertAlmostEqual(duration, expected, delta=0.08)
+        self.assertAlmostEqual(detail["total_seconds"], duration, delta=0.08)
+
     def test_manual_restart_from_segment_discards_future_audio(self):
         """A restart command returns to the selected segment."""
         from fastapi.testclient import TestClient

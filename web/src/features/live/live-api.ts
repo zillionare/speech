@@ -4,6 +4,18 @@
 export type LiveSegmentSource = 'tts' | 'live';
 export type LiveSegmentStatus = 'pending' | 'generating' | 'generated' | 'recorded' | 'missing' | 'error';
 
+// 抢话（真重叠）：人在 AI 说话时插话，服务端把这段人声单独存成 overlay 音轨。
+// offset_ms 是相对本段 AI 音频起点的偏移，导出时按该位置混回。
+export interface LiveOverlay {
+  id: string;
+  file?: string;
+  audio_url?: string;
+  offset_ms: number;
+  duration_ms: number;
+  duck_db?: number;
+  gain_db?: number;
+}
+
 export interface LiveSegment {
   index: number;
   text: string;
@@ -13,6 +25,9 @@ export interface LiveSegment {
   status: LiveSegmentStatus;
   audio_url?: string | null;
   start_seconds?: number;
+  pause_before_ms?: number;
+  pause_after_ms?: number;
+  overlays?: LiveOverlay[];
 }
 
 // Markdown 的 #/## 标题：作为章节起点，不参与朗读。

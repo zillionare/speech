@@ -3872,6 +3872,30 @@
   "@yovoice.live.finishRecording": {
     "defaultMessage": "Finish recording"
   },
+  "@yovoice.live.interrupt": {
+    "defaultMessage": "Interrupt"
+  },
+  "@yovoice.live.interruptHold": {
+    "defaultMessage": "Hold to interrupt (T) · wear headphones"
+  },
+  "@yovoice.live.interruptActive": {
+    "defaultMessage": "Interrupting — AI is ducked, release to stop"
+  },
+  "@yovoice.live.interruptActiveButton": {
+    "defaultMessage": "Release to end"
+  },
+  "@yovoice.live.interruptUnavailable": {
+    "defaultMessage": "Cannot interrupt right now: no AI audio is playing (or Web Audio is unavailable)"
+  },
+  "@yovoice.live.interruptSaved": {
+    "defaultMessage": "Interrupt saved to this segment"
+  },
+  "@yovoice.live.interruptDiscarded": {
+    "defaultMessage": "Interrupt was not saved"
+  },
+  "@yovoice.live.overlayBadge": {
+    "defaultMessage": "Interrupt ×{count}"
+  },
   "@yovoice.live.empty": {
     "defaultMessage": "No live sessions yet"
   },

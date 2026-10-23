@@ -8,7 +8,7 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useTranslator } from '@astryxdesign/core/i18n';
-import { Download, Pause, Play, Plus, Square, Volume2 } from 'lucide-react';
+import { Download, Mic, Pause, Play, Plus, Square, Volume2 } from 'lucide-react';
 import { AppDialog } from '../../shared/ui/app-dialog';
 import {
   deleteLiveSession, exportLiveSession, getLiveSession, listLiveSessions, prefetchLiveTts,
@@ -72,6 +72,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [recordScript, setRecordScript] = useState<{ index: number; text: string } | null>(null);
   const [alignment, setAlignment] = useState<number | null>(null);
   const [micActive, setMicActive] = useState(false);
+  // 抢话（真重叠）：按住“抢话”时 AI 继续低声说，人声录成 overlay 轨。
+  const [interruptActive, setInterruptActive] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [starting, setStarting] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -172,6 +174,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setAlignment(null);
       setMicActive(false);
       setStarting(false);
+      setInterruptActive(false);
       if (data.state === 'FINISHED' || data.has_final) {
         setRunState('FINISHED');
         setHint(t('@yovoice.live.sessionFinished'));
@@ -297,6 +300,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     setAlignment(null);
     setMicActive(false);
     setHasFinal(false);
+    setInterruptActive(false);
   }
 
   async function handleDelete(sid: string): Promise<void> {
@@ -344,6 +348,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setAsrPartial('');
       setAlignment(null);
       setRunState('IDLE');
+      setInterruptActive(false);
       setNewOpen(false);
       setNewText('');
       setNewTitle('');
@@ -364,6 +369,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   async function handleStart(): Promise<void> {
     if (!sessionId) return;
     if (runState === 'FINISHED') { setHint(t('@yovoice.live.alreadyFinished')); setHintIsError(true); return; }
+    // 在用户手势内预热 AudioContext：AI 播放与麦克风采集共用同一个 48kHz 时钟。
+    await ensureDriver()?.prepareAudio();
     // 音色/角色可能刚补上：开始前向服务端重新确认一次，避免旧的“缺少音色”挡住演播。
     const latest = await getLiveSession(sessionId).catch(() => null);
     const missing = latest ? (latest.missing_voices ?? []) : missingVoices;
@@ -389,6 +396,45 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   function handleTogglePause(): void {
     driverRef.current?.togglePause();
   }
+
+  // 抢话（真重叠）：按下开始、松开结束，AI 继续以 -12dB 播放。
+  const handleInterruptStart = useCallback((): void => {
+    if (runStateRef.current !== 'AI_SPEAKING') return;
+    void driverRef.current?.startOverlay();
+  }, []);
+
+  const handleInterruptEnd = useCallback((): void => {
+    driverRef.current?.endOverlay();
+  }, []);
+
+  // 快捷键：按住 T 抢话；输入框内与带修饰键时不触发。
+  useEffect(() => {
+    const isTyping = (target: EventTarget | null): boolean => {
+      const element = target as HTMLElement | null;
+      if (!element) return false;
+      return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' || element.isContentEditable;
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key.toLowerCase() !== 't' || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isTyping(event.target) || runStateRef.current !== 'AI_SPEAKING') return;
+      event.preventDefault();
+      handleInterruptStart();
+    };
+    const onKeyUp = (event: KeyboardEvent): void => {
+      if (event.key.toLowerCase() !== 't' || isTyping(event.target)) return;
+      handleInterruptEnd();
+    };
+    // 切走窗口时可能收不到 keyup，主动收尾，避免 AI 一直保持低声。
+    const onBlur = (): void => handleInterruptEnd();
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [handleInterruptEnd, handleInterruptStart]);
 
   function handleFinishRecording(): void {
     driverRef.current?.sendRecordDone();
@@ -467,6 +513,13 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     }
   }
 
+  // 抢话轨标记：让用户知道本段除了 AI 声还有自己插入的人声。
+  function overlayBadge(segment: LiveSegment) {
+    const count = segment.overlays?.length ?? 0;
+    if (count === 0) return null;
+    return <span className="seg-tag overlay" data-testid={`live-seg-overlay-${segment.index}`}>{t('@yovoice.live.overlayBadge', { count })}</span>;
+  }
+
   // 把详情里的时间轴信息合并进当前状态（不改动本地状态与选中项）。
   const applyTimeline = useCallback((data: LiveSessionDetail): void => {
     setTotalSeconds(data.total_seconds ?? 0);
@@ -535,7 +588,11 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
 
   // 每次渲染刷新回调，驱动始终拿到最新的状态闭包。
   handlersRef.current = {
-    onState: state => { setRunState(state); setStarting(false); },
+    onState: state => {
+      setRunState(state);
+      setStarting(false);
+      if (state !== 'AI_SPEAKING') setInterruptActive(false);
+    },
     onSegmentStart: frame => {
       activeAudioIndexRef.current = frame.index;
       const base = segmentsRef.current.find(item => item.index === frame.index)?.start_seconds ?? 0;
@@ -559,6 +616,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     },
     onFinished: audioUrl => {
       setRunState('FINISHED');
+      setInterruptActive(false);
       setRecordScript(null);
       setHasFinal(!!audioUrl);
       if (sessionId) void getLiveSession(sessionId).then(applyTimeline).catch(() => undefined);
@@ -579,6 +637,25 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     },
     onHint: (message, isError) => { setHint(message); setHintIsError(!!isError); },
     onMicChange: active => setMicActive(active),
+    // Web Audio 时钟推进时间轴走针；fallback <audio> 仍走元素 onTimeUpdate。
+    onPlaybackProgress: (index, offsetSeconds) => {
+      const base = segmentsRef.current.find(item => item.index === index)?.start_seconds ?? 0;
+      setPlayheadSeconds(Math.max(0, base + offsetSeconds));
+    },
+    onOverlayChange: active => setInterruptActive(active),
+    onOverlaySaved: frame => {
+      setSegments(list => list.map(item => item.index === frame.index
+        ? {
+            ...item,
+            overlays: [...(item.overlays ?? []), {
+              id: frame.overlay_id,
+              audio_url: frame.audio_url,
+              offset_ms: frame.offset_ms,
+              duration_ms: frame.duration_ms,
+            }],
+          }
+        : item));
+    },
   };
 
   const asrState = asrStatus.status ?? 'idle';
@@ -607,6 +684,19 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     <HStack className="live-toolbar" gap={2} vAlign="center" wrap="wrap">
       <Button size="sm" variant="primary" icon={<Play />} label={t('@yovoice.live.start')} data-testid="live-start" isDisabled={!canStart} isLoading={starting} onClick={() => void handleStart()} />
       <Button size="sm" icon={runState === 'PAUSED' ? <Play /> : <Pause />} label={runState === 'PAUSED' ? t('@yovoice.live.resume') : t('@yovoice.live.pause')} data-testid="live-pause" isDisabled={!driving} onClick={handleTogglePause} />
+      <Button
+        size="sm"
+        icon={<Mic />}
+        variant={interruptActive ? 'primary' : 'secondary'}
+        label={interruptActive ? t('@yovoice.live.interruptActiveButton') : t('@yovoice.live.interrupt')}
+        data-testid="live-interrupt"
+        isDisabled={runState !== 'AI_SPEAKING'}
+        onPointerDown={event => { event.preventDefault(); handleInterruptStart(); }}
+        onPointerUp={handleInterruptEnd}
+        onPointerLeave={handleInterruptEnd}
+        onPointerCancel={handleInterruptEnd}
+      />
+      {runState === 'AI_SPEAKING' ? <span className="eyebrow live-interrupt-tip" data-testid="live-interrupt-tip">{interruptActive ? t('@yovoice.live.interruptActive') : t('@yovoice.live.interruptHold')}</span> : null}
       {runState === 'RECORDING' ? <Button size="sm" icon={<Square />} label={t('@yovoice.live.finishRecording')} data-testid="live-finish-record" onClick={handleFinishRecording} /> : null}
       <Button size="sm" icon={<Volume2 />} label={previewMode ? t('@yovoice.live.previewStop') : t('@yovoice.live.preview')} data-testid="live-preview" isDisabled={!previewMode && !previewable} onClick={handleTogglePreview} />
       <Button size="sm" icon={<Download />} label={t('@yovoice.live.export')} data-testid="live-export" isDisabled={!canExport} isLoading={exporting} onClick={() => void handleExport()} />
@@ -688,6 +778,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                         }
                       }}
                     />
+                    {overlayBadge(segment)}
                     <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
                   </HStack>
                 ) : (
@@ -695,6 +786,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                     <span className="seg-num">{String(segment.index + 1).padStart(2, '0')}</span>
                     <span className="seg-speaker">{segment.speaker || t('@yovoice.live.narrator')}</span>
                     <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
+                    {overlayBadge(segment)}
                     <span className="seg-text">{segment.text}</span>
                     <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
                   </button>

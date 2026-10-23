@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from .audio_processing import normalize_wav_loudness
 from .config import TTSProviderProfile, load_config, save_config_to_yaml
 from .engines.base import generate_single_with_pauses
+from .mixer import build_mix_plan, write_mix_wav
 from .pause_plan import plan_boundary_pauses
 from .models import (
     AppConfigResponse,
@@ -130,11 +131,17 @@ def _discard_live_audio(session: dict, start_index: int) -> None:
         (session_dir / filename).unlink(missing_ok=True)
         segment.pop("audio_filename", None)
         segment.pop("loudness_normalized", None)
+        for overlay in segment.get("overlays") or []:
+            name = overlay.get("file") if isinstance(overlay, dict) else None
+            if name:
+                (session_dir / str(name)).unlink(missing_ok=True)
+        segment.pop("overlays", None)
         segment["status"] = "pending"
     (session_dir / "final.wav").unlink(missing_ok=True)
     # 编辑/重录后章节时间戳会失效，连同导出产物一起清掉。
     for stale in ("final.m4a", "chapters.json", "chapters.cue"):
         (session_dir / stale).unlink(missing_ok=True)
+    _persist_live_session_segments(session)
 
 
 def _segment_pause_ms(segment: dict) -> int:
@@ -156,15 +163,13 @@ def _ensure_segment_pauses(segments: list[dict], settings, seed) -> None:
 
 
 def _merge_live_audio(session: dict) -> Optional[str]:
-    """Loudness-normalize and merge all available segments into one WAV.
+    """Normalize and mix all available segments (speech + pauses + overlays).
 
-    The same planned pauses that the driver waited out are inserted here so
-    the exported file matches what the performer heard.
+    The mixer and ``_live_segment_timeline`` share one plan, so the exported
+    WAV, chapter markers and segment offsets all agree, including when a human
+    interrupt runs past the end of its AI segment.
     """
     session_dir = Path(session["dir"])
-    target_rate = 24000
-    chunks: list[np.ndarray] = []
-    has_audio = False
     for segment in session["segments"]:
         index = segment.get("index", 0)
         filename = segment.get("audio_filename") or f"seg_{index:04d}.wav"
@@ -175,35 +180,12 @@ def _merge_live_audio(session: dict) -> Optional[str]:
             normalize_wav_loudness(path)
             segment["loudness_normalized"] = True
             segment["audio_filename"] = filename
-        with wave.open(str(path), "rb") as source:
-            rate = source.getframerate()
-            channels = source.getnchannels()
-            samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
-        if channels > 1:
-            samples = samples.reshape(-1, channels).mean(axis=1)
-        samples = samples.astype(np.float32)
-        if rate != target_rate and len(samples) > 1:
-            old_positions = np.linspace(0.0, 1.0, len(samples))
-            new_length = max(1, round(len(samples) * target_rate / rate))
-            samples = np.interp(
-                np.linspace(0.0, 1.0, new_length), old_positions, samples,
-            )
-        if has_audio:
-            pause_ms = _segment_pause_ms(segment)
-            if pause_ms > 0:
-                chunks.append(np.zeros(int(round(target_rate * pause_ms / 1000)), dtype="<i2"))
-        chunks.append(np.clip(samples, -32768, 32767).astype("<i2"))
-        has_audio = True
-    if not chunks:
+    plan = build_mix_plan(session_dir, session["segments"])
+    if not plan.segments:
         return None
 
     output = session_dir / "final.wav"
-    merged = np.concatenate(chunks)
-    with wave.open(str(output), "wb") as target:
-        target.setnchannels(1)
-        target.setsampwidth(2)
-        target.setframerate(target_rate)
-        target.writeframes(merged.tobytes())
+    write_mix_wav(plan, session_dir, output)
     normalize_wav_loudness(output)
     return output.name
 
@@ -218,28 +200,24 @@ def _wav_duration_seconds(path: Path) -> float:
 
 
 def _live_segment_timeline(session_dir: Path, segments: list[dict]) -> tuple[dict[int, float], float]:
-    """按导出合并顺序（跳过缺音频的段）算出每段起点与总时长。
+    """按混音计划算出每段起点与总时长。
 
-    段间停顿与 ``_merge_live_audio`` 保持一致，否则详情页/章节时间戳
-    会比 final.wav 提前。
+    计划与 ``_merge_live_audio`` 同源（含段间停顿与 overlay 延长），
+    否则详情页/章节时间戳会比 final.wav 提前。
     """
+    plan = build_mix_plan(session_dir, segments)
+    by_index = {segment.index: segment for segment in plan.segments}
     starts: dict[int, float] = {}
     total = 0.0
-    has_audio = False
     for segment in sorted(segments, key=lambda item: int(item.get("index", 0))):
         index = int(segment.get("index", 0))
-        filename = segment.get("audio_filename") or f"seg_{index:04d}.wav"
-        path = session_dir / filename
-        duration = _wav_duration_seconds(path)
-        if path.exists():
-            if has_audio:
-                total += _segment_pause_ms(segment) / 1000.0
+        planned = by_index.get(index)
+        if planned is None:
             starts[index] = total
-            has_audio = True
         else:
-            starts[index] = total
-        total += duration
-    return starts, total
+            starts[index] = planned.start_seconds
+            total = planned.end_seconds
+    return starts, plan.total_seconds
 
 
 def _live_chapter_timings(
@@ -370,6 +348,45 @@ def _persist_live_session_segments(session: dict) -> None:
         )
     except (OSError, TypeError, json.JSONDecodeError):
         logger.warning("Unable to persist Live Studio segment metadata")
+
+
+def _save_live_overlay(
+    session: dict,
+    segment: dict,
+    pcm: bytes,
+    offset_ms: int,
+    duck_db: float = -12.0,
+) -> Optional[dict]:
+    """Write one human interrupt to a WAV and attach it to its segment."""
+    if not pcm:
+        return None
+    from .live.wav_writer import write_wav
+
+    session_dir = Path(session["dir"])
+    index = int(segment.get("index", 0))
+    existing = segment.setdefault("overlays", [])
+    number = len(existing) + 1
+    filename = f"seg_{index:04d}_overlay_{number:02d}.wav"
+    while (session_dir / filename).exists():
+        number += 1
+        filename = f"seg_{index:04d}_overlay_{number:02d}.wav"
+    path = session_dir / filename
+    write_wav(path, pcm, sample_rate=16000, channels=1)
+    normalize_wav_loudness(path)
+    duration_ms = int(round(len(pcm) / 32))  # 16 kHz mono PCM16 = 32 bytes/ms
+    if duration_ms <= 0:
+        return None
+    entry = {
+        "id": f"ov_{number:02d}",
+        "file": filename,
+        "offset_ms": max(0, int(offset_ms)),
+        "duration_ms": duration_ms,
+        "duck_db": duck_db,
+        "gain_db": 0.0,
+    }
+    existing.append(entry)
+    _persist_live_session_segments(session)
+    return entry
 
 
 def _ensure_live_preview_normalized(
@@ -1486,6 +1503,73 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         asr_queue: asyncio.Queue = asyncio.Queue()
         auto_done_event = asyncio.Event()
 
+        # Human interrupt ("抢话"): recorded while the AI keeps playing, then
+        # mixed back into its segment on export.  Purely additive - it does not
+        # consume a script slot.
+        overlay_state = {
+            "active": False,
+            "index": -1,
+            "offset_ms": 0,
+            "duck_db": -12.0,
+            "pcm": bytearray(),
+            "pending_ai_finished": None,
+        }
+
+        async def start_overlay(frame: dict) -> None:
+            if overlay_state["active"]:
+                return
+            cur = session.get("cursor", 0)
+            segs = session["segments"]
+            if not (0 <= cur < len(segs)) or segs[cur].get("source") != "tts":
+                return
+            if session.get("state") != "AI_SPEAKING":
+                return
+            try:
+                offset_ms = max(0, int(frame.get("offset_ms") or 0))
+            except (TypeError, ValueError):
+                offset_ms = 0
+            overlay_state.update(
+                active=True, index=cur, offset_ms=offset_ms, pcm=bytearray(),
+            )
+            await send_json({
+                "type": "overlay_started", "index": cur, "offset_ms": offset_ms,
+            })
+
+        def discard_overlay() -> None:
+            overlay_state.update(
+                active=False, index=-1, pcm=bytearray(), pending_ai_finished=None,
+            )
+
+        async def finish_overlay() -> Optional[dict]:
+            if not overlay_state["active"]:
+                return None
+            index = int(overlay_state["index"])
+            offset_ms = int(overlay_state["offset_ms"])
+            duck_db = float(overlay_state["duck_db"])
+            pcm = bytes(overlay_state["pcm"])
+            overlay_state.update(active=False, index=-1, pcm=bytearray())
+            entry = None
+            segs = session["segments"]
+            if pcm and 0 <= index < len(segs):
+                entry = await asyncio.get_event_loop().run_in_executor(
+                    None, _save_live_overlay,
+                    session, segs[index], pcm, offset_ms, duck_db,
+                )
+            if entry is not None:
+                await send_json({
+                    "type": "overlay_saved",
+                    "index": index,
+                    "overlay_id": entry["id"],
+                    "offset_ms": entry["offset_ms"],
+                    "duration_ms": entry["duration_ms"],
+                    "audio_url": f"/api/live/{session_id}/audio/{entry['file']}",
+                })
+            else:
+                await send_json({"type": "overlay_discarded", "index": index})
+            pending = overlay_state["pending_ai_finished"]
+            overlay_state["pending_ai_finished"] = None
+            return pending
+
         async def run_driver():
             nonlocal asr_silence_ms
             segs = session["segments"]
@@ -1724,6 +1808,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 if msg["type"] == "websocket.disconnect":
                     raise WebSocketDisconnect()
                 if "bytes" in msg and msg["bytes"] is not None:
+                    if overlay_state["active"]:
+                        # Interrupt audio goes to its own overlay track and is
+                        # never fed to ASR/alignment.
+                        overlay_state["pcm"].extend(msg["bytes"])
+                        continue
                     # Mic PCM frame: buffer under current live cursor
                     cur = session.get("cursor", 0)
                     record_buffers.setdefault(cur, bytearray()).extend(msg["bytes"])
@@ -1766,7 +1855,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         frame = json.loads(msg["text"])
                     except json.JSONDecodeError:
                         continue
+                    if frame.get("type") == "overlay_start":
+                        await start_overlay(frame)
+                        continue
+                    if frame.get("type") == "overlay_end":
+                        pending = await finish_overlay()
+                        if pending is not None:
+                            return pending
+                        continue
                     if frame.get("type") == "pause":
+                        discard_overlay()
                         previous_state = session["state"]
                         if previous_state != "PAUSED":
                             session["state"] = "PAUSED"
@@ -1786,6 +1884,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                                 if paused_frame.get("type") == "restart_from":
                                     target_index = paused_frame.get("index")
                                     if isinstance(target_index, int) and 0 <= target_index < len(session["segments"]):
+                                        discard_overlay()
                                         return {"type": "restart_from", "index": target_index}
                             session["state"] = previous_state
                             await send_json({"type": "state", "state": previous_state})
@@ -1795,6 +1894,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     if frame.get("type") == "restart_from":
                         target_index = frame.get("index")
                         if isinstance(target_index, int) and 0 <= target_index < len(session["segments"]):
+                            discard_overlay()
                             return {"type": "restart_from", "index": target_index}
                         continue
                     # Optional: surface ASR partials to client
@@ -1802,6 +1902,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         await send_json({"type": "asr_partial", "text": frame.get("text", "")})
                         continue
                     if predicate(frame):
+                        if overlay_state["active"] and frame.get("type") == "ai_finished":
+                            # AI finished while the human is still talking:
+                            # hold the advance until overlay_end arrives.
+                            overlay_state["pending_ai_finished"] = frame
+                            continue
                         if (
                             frame.get("type") == "record_done"
                             and config.asr.enabled
@@ -2061,6 +2166,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "audio_filename": filename if has_audio else None,
                 "audio_url": audio_url,
                 "start_seconds": round(starts.get(idx, 0.0), 3),
+                "overlays": seg.get("overlays") or [],
             })
 
         has_final = (session_dir / "final.wav").exists()

@@ -3872,6 +3872,30 @@
   "@yovoice.live.finishRecording": {
     "defaultMessage": "結束錄音"
   },
+  "@yovoice.live.interrupt": {
+    "defaultMessage": "搶話"
+  },
+  "@yovoice.live.interruptHold": {
+    "defaultMessage": "按住搶話（T）· 請戴耳機"
+  },
+  "@yovoice.live.interruptActive": {
+    "defaultMessage": "正在搶話 · AI 已降低音量，鬆開結束"
+  },
+  "@yovoice.live.interruptActiveButton": {
+    "defaultMessage": "鬆開結束"
+  },
+  "@yovoice.live.interruptUnavailable": {
+    "defaultMessage": "目前無法搶話：AI 未在播放，或瀏覽器不支援 Web Audio"
+  },
+  "@yovoice.live.interruptSaved": {
+    "defaultMessage": "搶話已儲存到本段音軌"
+  },
+  "@yovoice.live.interruptDiscarded": {
+    "defaultMessage": "搶話未儲存"
+  },
+  "@yovoice.live.overlayBadge": {
+    "defaultMessage": "搶話 ×{count}"
+  },
   "@yovoice.live.empty": {
     "defaultMessage": "尚無直播工作階段"
   },

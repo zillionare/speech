@@ -1122,6 +1122,7 @@
   .seg-speaker { flex: none; max-width: calc(var(--spacing-8) * 2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-sm); color: var(--color-text-secondary); }
   .seg-tag { flex: none; padding: 0 var(--spacing-2); border-radius: var(--radius-full); background: var(--app-surface); font-size: var(--font-size-xs); }
   .seg-tag.live { background: var(--app-accent); color: var(--app-on-film); }
+  .seg-tag.overlay { border: var(--border-width) solid var(--app-accent); color: var(--app-accent); background: transparent; }
   .seg-text { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; line-height: 1.5; }
   .seg-status { flex: none; padding: 0 var(--spacing-2); border: var(--border-width) solid currentColor; border-radius: var(--radius-full); font-size: var(--font-size-xs); }
   .seg-status.pending, .seg-status.missing { color: var(--app-muted); }
@@ -1134,6 +1135,7 @@
   .live-status { flex: none; padding: var(--spacing-3) var(--spacing-5); border-top: var(--border-width) solid var(--app-line); background: var(--app-surface); }
   .live-state { flex: none; }
   .live-mic { color: var(--color-error); font-size: var(--font-size-xs); }
+  .live-interrupt-tip { flex: none; color: var(--app-muted); }
   .live-hint { margin: 0; font-size: var(--app-small-font); }
   .live-hint.error { color: var(--color-error); }
   .live-asr-track { display: block; height: var(--spacing-1); min-height: 4px; border-radius: var(--radius-full); background: var(--app-line); overflow: hidden; }

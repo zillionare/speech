@@ -84,6 +84,9 @@ export class LiveDriver {
   private captureSource: MediaStreamAudioSourceNode | null = null;
   private captureSink: GainNode | null = null;
   private audioWorkletReady = false;
+  // 某些来源（例如带自签名证书的局域网 IP）会拒绝加载 blob 形式的 worklet，
+  // 一旦失败就固定退回 ScriptProcessor，避免每段录音都重试导致延迟。
+  private workletUnavailable = false;
   private pendingWavBlob: ArrayBuffer | null = null;
   private pendingAudioIndex: number | null = null;
   private micPermissionGranted = false;
@@ -311,13 +314,21 @@ export class LiveDriver {
       this.captureSink.gain.value = 0;
       this.micEnabled = true;
 
-      if (this.audioCtx.audioWorklet) {
+      if (this.audioCtx.audioWorklet && !this.workletUnavailable) {
         if (!this.audioWorkletReady) {
-          const moduleUrl = this.workletModuleUrl();
-          await this.audioCtx.audioWorklet.addModule(moduleUrl);
-          URL.revokeObjectURL(moduleUrl);
-          this.audioWorkletReady = true;
+          try {
+            const moduleUrl = this.workletModuleUrl();
+            await this.audioCtx.audioWorklet.addModule(moduleUrl);
+            URL.revokeObjectURL(moduleUrl);
+            this.audioWorkletReady = true;
+          } catch (error) {
+            // 退回到 ScriptProcessorNode：功能等价，只是延迟略高。
+            this.workletUnavailable = true;
+            console.warn('AudioWorklet 不可用，改用 ScriptProcessor 采集麦克风', error);
+          }
         }
+      }
+      if (this.audioCtx.audioWorklet && this.audioWorkletReady) {
         const node = new AudioWorkletNode(this.audioCtx, 'cap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
         node.port.onmessage = (event: MessageEvent) => {
           const data = event.data as { buffer?: ArrayBuffer; sampleRate?: number } | null;

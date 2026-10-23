@@ -1435,13 +1435,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         auto_done_event = asyncio.Event()
 
         async def run_driver():
+            nonlocal asr_silence_ms
             segs = session["segments"]
             idx = 0
 
             async def restart_from(target_index: int, from_index: int) -> None:
+                nonlocal asr_silence_ms
                 for discarded_index in range(target_index, len(segs)):
                     record_buffers.pop(discarded_index, None)
                 asr_buffer.clear()
+                asr_silence_ms = 0
                 record_state["generation"] += 1
                 record_state["transcript"] = ""
                 record_state["auto_done"] = False
@@ -1544,6 +1547,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                             return
                         session["state"] = "RECORDING"
                         asr_buffer.clear()
+                        asr_silence_ms = 0
                         record_state["generation"] += 1
                         record_state["transcript"] = ""
                         record_state["auto_done"] = False
@@ -1609,6 +1613,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         # Helper to await a matching JSON frame from the client, while
         # routing binary mic frames into record_buffers.
         async def _wait_for(websocket, predicate):
+            nonlocal asr_silence_ms
             while True:
                 if (
                     auto_done_event.is_set()

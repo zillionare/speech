@@ -1438,6 +1438,13 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             return
         await ws.accept()
 
+        # 预热 ASR：/api/live/start 只为新建会话触发预热，从磁盘恢复的旧会话
+        # （例如服务重启后继续演播）会停在 idle，第一个真人段就会报“模型未就绪”。
+        if config.asr.enabled and any(
+            seg.get("source") == "live" for seg in session.get("segments", [])
+        ):
+            live_registry.get_asr().start_warmup()
+
         # Bind driver
         if session.get("_driver_ws") is not None:
             await ws.close(code=1008, reason="driver already connected")
@@ -1485,6 +1492,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         async def wait_for_asr() -> bool:
             if not config.asr.enabled:
                 return False
+            # 兜底：旧会话恢复或服务刚重启时模型可能仍是 idle，这里再触发一次
+            # （已 ready / 正在加载时 start_warmup 会直接返回）。
+            asr.start_warmup()
             while asr.is_warming:
                 await asyncio.sleep(0.25)
             return asr.is_ready

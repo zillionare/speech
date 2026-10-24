@@ -244,6 +244,96 @@ class LiveStudioE2ETests(unittest.TestCase):
         finally:
             srv._resolve_engine = original
 
+    def test_resumed_session_warms_asr_on_websocket_connect(self):
+        """服务重启后继续旧会话：WS 连接要补触发 ASR 预热，而不是直接报未就绪。"""
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+
+        from tts_service.live.asr_engine import ASRResult
+
+        # 1) 用 ASR 关闭的旧实例创建会话，模拟“重启前的磁盘会话”。
+        app1, restore1 = _make_app(self.tmpdir, asr_enabled=False)
+        try:
+            with TestClient(app1) as client:
+                resp = client.post("/api/live/start", json={
+                    "text": "Bowen: 第一句AI。\nAaron: 第二句真人。",
+                })
+                self.assertEqual(resp.status_code, 200)
+                sid = resp.json()["session_id"]
+        finally:
+            restore1()
+
+        warmups = []
+
+        class _LazyASR:
+            """只有 start_warmup 被调用后才 ready，用来暴露漏预热的问题。"""
+
+            def __init__(self, _cfg, progress_callback=None):
+                self._model = None
+                self._progress = {
+                    "status": "idle", "progress": 0.0,
+                    "message": "等待 ASR 模型", "error": None,
+                }
+
+            @property
+            def is_ready(self):
+                return self._model is not None
+
+            @property
+            def is_warming(self):
+                return False
+
+            @property
+            def progress(self):
+                return dict(self._progress)
+
+            def start_warmup(self):
+                warmups.append(1)
+                self._model = lambda *args, **kwargs: {"text": "", "segments": []}
+                self._progress.update(status="ready", progress=1.0, message="ASR 模型已就绪")
+                return True
+
+            async def transcribe_chunk(self, _pcm):
+                return ASRResult(text="", audio_ms=0)
+
+        with patch("tts_service.live.asr_engine.EmbeddedASR", _LazyASR):
+            app2, restore2 = _make_app(self.tmpdir, asr_enabled=True)
+            try:
+                with TestClient(app2) as client:
+                    self.assertFalse(client.get("/api/asr/status").json()["ready"])
+                    # 刷新页面会先把磁盘会话装回内存
+                    self.assertEqual(client.get(f"/api/live/{sid}").status_code, 200)
+
+                    frames = []
+                    current = -1
+                    with client.websocket_connect(f"/ws/live/{sid}") as ws:
+                        while len(frames) < 80:
+                            msg = ws.receive()
+                            if msg.get("bytes") is not None:
+                                ws.send_text(json.dumps({
+                                    "type": "ai_finished", "index": current,
+                                }))
+                                continue
+                            frame = json.loads(msg["text"])
+                            frames.append(frame)
+                            if frame["type"] == "segment_start":
+                                current = frame["index"]
+                            elif frame["type"] == "state" and frame["state"] == "RECORDING":
+                                ws.send_bytes(b"\x00\x00" * 8000)
+                                ws.send_text(json.dumps({
+                                    "type": "record_done", "index": current,
+                                }))
+                            elif frame["type"] in {"finished", "error"}:
+                                break
+
+                    types = [f["type"] for f in frames]
+                    self.assertNotIn("error", types)
+                    self.assertIn("finished", types)
+                    self.assertTrue(warmups, "WS 连接没有补触发 ASR 预热")
+                    self.assertTrue(client.get("/api/asr/status").json()["ready"])
+            finally:
+                restore2()
+
     def test_asr_accumulates_chunks_and_auto_completes(self):
         """A final ASR chunk completes a fully matched human segment."""
         from fastapi.testclient import TestClient

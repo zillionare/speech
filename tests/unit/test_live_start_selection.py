@@ -209,5 +209,70 @@ class LiveCharacterRoleTests(unittest.TestCase):
             self.assertEqual(data["segments"][0]["status"], "missing")
 
 
+class LiveVoiceBindingTests(unittest.TestCase):
+    """新建演播时可以把剧本角色绑到音色库里的任意音色（调试用）。"""
+
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        _write_wav(self.tmpdir / "voices" / "Bowen.wav")
+        _write_wav(self.tmpdir / "voices" / "Elyn.wav")
+        self.app = _make_app(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _start(self, client, text: str, bindings: dict) -> dict:
+        response = client.post("/api/live/start", json={
+            "text": text,
+            "live_speakers": ["Nobody"],
+            "voice_bindings": bindings,
+        })
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_binding_overrides_default_resolution(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            data = self._start(
+                client,
+                "宽粉：第一句。\n\nAaron：第二句。",  # 全角冒号同样要能识别角色
+                {"宽粉": "Elyn", "Aaron": "Bowen.normal"},
+            )
+            self.assertEqual(data["missing_voices"], [])
+            self.assertEqual(
+                [seg["resolved_voice"] for seg in data["segments"]],
+                ["Elyn.normal", "Bowen.normal"],
+            )
+            self.assertEqual(data["voice_bindings"], {
+                "宽粉": "Elyn", "aaron": "Bowen.normal",
+            })
+
+    def test_binding_survives_session_reload(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            session_id = self._start(
+                client, "宽粉: 刷新后仍用绑定的音色。", {"宽粉": "Elyn"},
+            )["session_id"]
+
+        # 新 app 实例：内存会话丢失，只能从磁盘 meta 恢复。
+        reloaded_app = _make_app(self.tmpdir)
+        with TestClient(reloaded_app) as client:
+            detail = client.get(f"/api/live/{session_id}").json()
+            self.assertEqual(detail["missing_voices"], [])
+            self.assertEqual(detail["segments"][0]["resolved_voice"], "Elyn.normal")
+
+    def test_unknown_bound_voice_is_reported_missing(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            data = self._start(client, "宽粉: 绑定了一个不存在的音色。", {"宽粉": "Ghost"})
+            self.assertEqual(data["missing_voices"], ["宽粉"])
+            self.assertEqual(data["segments"][0]["status"], "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

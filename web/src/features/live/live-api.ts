@@ -16,6 +16,12 @@ export interface LiveOverlay {
   gain_db?: number;
 }
 
+// 句内长静音（>1.2s）：只做提示，压缩必须由用户确认后再调用。
+export interface LiveLongPause {
+  start_ms: number;
+  duration_ms: number;
+}
+
 export interface LiveSegment {
   index: number;
   text: string;
@@ -28,6 +34,7 @@ export interface LiveSegment {
   pause_before_ms?: number;
   pause_after_ms?: number;
   overlays?: LiveOverlay[];
+  long_pauses?: LiveLongPause[];
 }
 
 // Markdown 的 #/## 标题：作为章节起点，不参与朗读。
@@ -66,6 +73,7 @@ export interface LiveSessionDetail {
   chapters?: LiveChapter[];
   total_seconds?: number;
   missing_voices?: string[];
+  voice_bindings?: Record<string, string>;
   has_final?: boolean;
   final_audio_url?: string | null;
   m4a_audio_url?: string | null;
@@ -81,6 +89,8 @@ export interface LiveStartResult {
   total_seconds?: number;
   live_speakers: string[];
   missing_voices?: string[];
+  // 新建时的人工音色绑定（角色名小写 → 音色名）。
+  voice_bindings?: Record<string, string>;
   asr_required: boolean;
   asr: LiveAsrStatus;
 }
@@ -114,12 +124,19 @@ export function startLiveSession(
   text: string,
   title: string,
   liveSpeakers: string[] = [],
+  voiceBindings: Record<string, string> = {},
 ): Promise<LiveStartResult> {
   return request<LiveStartResult>('/api/live/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, title, live_speakers: liveSpeakers }),
+    body: JSON.stringify({ text, title, live_speakers: liveSpeakers, voice_bindings: voiceBindings }),
   });
+}
+
+// 供“角色 → 音色”下拉使用：读取当前音色库里的 speaker 名称。
+export function listAvailableVoices(): Promise<string[]> {
+  return request<{ voices: { speaker: string }[] }>('/api/voices')
+    .then(payload => (payload.voices ?? []).map(voice => voice.speaker));
 }
 
 export function listLiveSessions(): Promise<LiveSession[]> {
@@ -150,10 +167,61 @@ export function exportLiveSession(sessionId: string): Promise<LiveExportResult> 
   return request<LiveExportResult>(`/api/live/${sessionId}/export`, { method: 'POST' });
 }
 
-export function updateLiveSegment(sessionId: string, index: number, text: string): Promise<unknown> {
+// from = 客户端以为的“当前文本”。服务端据此拒绝过期/错位的写回（乐观并发），
+// 避免把一段的文字写进另一段（表现为整句重复）。
+export function updateLiveSegment(
+  sessionId: string,
+  index: number,
+  text: string,
+  from?: string,
+): Promise<unknown> {
   return request(`/api/live/${sessionId}/segment/${index}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(from === undefined ? { text } : { text, from }),
+  });
+}
+
+export interface LiveCompressPausesResult {
+  index: number;
+  audio_filename: string;
+  audio_url: string;
+  duration_seconds: number;
+  removed_ms: number;
+  long_pauses: LiveLongPause[];
+}
+
+// 人工确认后压缩该段的句内长停顿。
+export function compressLivePauses(
+  sessionId: string,
+  index: number,
+): Promise<LiveCompressPausesResult> {
+  return request(`/api/live/${sessionId}/segment/${index}/compress-pauses`, {
+    method: 'POST',
+  });
+}
+
+// 只重新生成指定的 AI 段：改完某一句后补这一条，不影响其他段。
+export interface LiveSegmentGenerateResult {
+  session_id: string;
+  index: number;
+  status: LiveSegmentStatus;
+  audio_filename?: string | null;
+  audio_url: string | null;
+  duration_seconds: number;
+  start_seconds: number;
+  total_seconds: number;
+  long_pauses?: LiveLongPause[];
+}
+
+export function generateLiveSegment(
+  sessionId: string,
+  index: number,
+  engine?: string,
+): Promise<LiveSegmentGenerateResult> {
+  return request<LiveSegmentGenerateResult>(`/api/live/${sessionId}/segment/${index}/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(engine ? { engine } : {}),
   });
 }

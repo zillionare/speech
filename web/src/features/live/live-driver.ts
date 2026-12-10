@@ -4,7 +4,7 @@
 // P1：AI 播放与麦克风采集共用同一个 AudioContext（48kHz），播放走 AudioBufferSourceNode；
 // 抢话时 AI 下行 duck 到 -12dB，人声作为 overlay 轨单独送到服务端，导出时再混回本段。
 import type { TranslatorFn } from '@astryxdesign/core/i18n';
-import type { LiveAsrStatus } from './live-api';
+import type { LiveAsrStatus, LiveLongPause } from './live-api';
 
 const SAMPLE_RATE = 48000;
 const DUCK_DB = -12;
@@ -31,6 +31,10 @@ export interface LiveSegmentDoneFrame {
   index: number;
   source: string;
   audio_url: string | null;
+  // 服务端回写的最终文本（现场演绎按识别结果通过时，会与脚本不同）。
+  text?: string;
+  // 句内 >1.2s 的长停顿：只做提示，是否压缩由用户确认。
+  long_pauses?: LiveLongPause[];
 }
 
 export interface LiveOverlayFrame {
@@ -49,9 +53,12 @@ export interface LiveDriverCallbacks {
   onAsrPartial: (text: string) => void;
   onAlignment: (ratio: number, matched: number, total: number) => void;
   onSegmentDone: (frame: LiveSegmentDoneFrame) => void;
+  // 后台预生成完成（只更新行状态，不弹提示）。
+  onSegmentPrefetched?: (frame: LiveSegmentDoneFrame) => void;
   onFinished: (audioUrl: string | null) => void;
   onError: (message: string) => void;
-  onRestart: (toIndex: number) => void;
+  // discard=false 表示只重播：本地不要清空已有音频。
+  onRestart: (toIndex: number, discard: boolean) => void;
   onHint: (message: string, isError?: boolean) => void;
   onMicChange: (active: boolean) => void;
   // AI 播放进度（Web Audio 时钟），用于时间轴走针。
@@ -81,8 +88,10 @@ interface LiveFrame {
   matched?: number;
   total?: number;
   audio_url?: string | null;
+  long_pauses?: LiveLongPause[];
   message?: string;
   to_index?: number;
+  discard?: boolean;
   status?: string;
   progress?: number;
   error?: string;
@@ -97,6 +106,8 @@ export interface LiveDriverOptions {
   translate: TranslatorFn;
   // 由页面在每次渲染刷新，避免驱动持有陈旧的闭包。
   callbacks: { current: LiveDriverCallbacks | null };
+  // 选定的输入设备；缺省（或空串）时用系统默认麦克风。
+  micDeviceId?: string;
 }
 
 export class LiveDriver {
@@ -104,6 +115,7 @@ export class LiveDriver {
   private serverState = 'IDLE';
   private currentIndex = -1;
   private micEnabled = false;
+  private micDeviceId = '';
   private mediaStream: MediaStream | null = null;
   // 播放与采集共用的单一 AudioContext（48kHz，采集端再降采样到 16k 上行）。
   private audioCtx: AudioContext | null = null;
@@ -146,6 +158,24 @@ export class LiveDriver {
     this.audio = options.audio;
     this.translate = options.translate;
     this.callbacks = options.callbacks;
+    this.micDeviceId = options.micDeviceId ?? '';
+  }
+
+  /** 切换输入设备；正在录音时先关麦，下一段录音会用新设备。 */
+  setMicDevice(deviceId: string): void {
+    const next = deviceId || '';
+    if (next === this.micDeviceId) return;
+    this.micDeviceId = next;
+    if (this.micEnabled) this.stopMic();
+  }
+
+  /** 构造 getUserMedia 的音频约束，统一带上已选设备。 */
+  private micConstraints(sampleRate: number, extra: MediaTrackConstraints = {}): MediaStreamConstraints {
+    const audio: MediaTrackConstraints = { channelCount: 1, sampleRate: { ideal: sampleRate }, ...extra };
+    if (this.micDeviceId) {
+      audio.deviceId = { exact: this.micDeviceId };
+    }
+    return { audio };
   }
 
   get state(): string {
@@ -160,9 +190,17 @@ export class LiveDriver {
     return this.overlayActive;
   }
 
-  connect(): void {
+  connect(startIndex: number | null = null): void {
+    // 重录会复用同一个驱动实例重连；先把上一条连接关掉，避免两条 WS 抢同一会话。
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+      this.ws = null;
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/ws/live/${this.sessionId}`;
+    // 显式传入起点（含 0）才是“重录”：服务端据此丢掉该段及之后的旧音频。
+    const query = startIndex === null ? '' : `?start_index=${Math.max(0, startIndex)}`;
+    const url = `${proto}//${location.host}/ws/live/${this.sessionId}${query}`;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => this.callbacks.current?.onHint(this.translate('@yovoice.live.connected'));
@@ -213,7 +251,7 @@ export class LiveDriver {
       return;
     }
     if (!window.isSecureContext) throw new Error('not a secure context');
-    const probe = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: { ideal: 16000 } } });
+    const probe = await navigator.mediaDevices.getUserMedia(this.micConstraints(16000));
     probe.getTracks().forEach(track => track.stop());
     this.micPermissionGranted = true;
     await this.prepareAudio();
@@ -237,17 +275,20 @@ export class LiveDriver {
   }
 
   // 从某段重新开始：结束抢话、停麦、停播后通知服务器。
-  requestRestart(index: number): void {
+  // discard=false 表示只重播、保留已有音频（重新生成某条后从该段再放一遍）。
+  requestRestart(index: number, discard = true): void {
     if (!this.isOpen()) return;
     this.abortOverlay();
     this.stopMic();
     this.stopPlayback();
-    this.send({ type: 'restart_from', index });
+    this.send({ type: 'restart_from', index, discard });
   }
 
   // 手动结束当前真人段（ASR 未启用或提前说完时使用）。
-  sendRecordDone(): void {
-    if (this.currentIndex >= 0) this.send({ type: 'record_done', index: this.currentIndex });
+  // adoptAsr=true：强行通过，并用 ASR 识别结果覆盖原稿（现场演绎）。
+  sendRecordDone(adoptAsr = false): void {
+    if (this.currentIndex < 0) return;
+    this.send({ type: 'record_done', index: this.currentIndex, adopt_asr: adoptAsr });
   }
 
   // ── 抢话（真重叠）──
@@ -387,7 +428,7 @@ export class LiveDriver {
         this.currentIndex = to;
         this.stopMic();
         this.stopPlayback();
-        this.callbacks.current?.onRestart(to);
+        this.callbacks.current?.onRestart(to, frame.discard !== false);
         break;
       }
       case 'overlay_started': {
@@ -426,6 +467,17 @@ export class LiveDriver {
           index: frame.index ?? 0,
           source: frame.source ?? 'tts',
           audio_url: frame.audio_url ?? null,
+          text: typeof frame.text === 'string' ? frame.text : undefined,
+          long_pauses: frame.long_pauses,
+        });
+        break;
+      case 'segment_prefetched':
+        // 后台预生成完成：只把该行点亮成“已生成/可试听”，不提示、不切段。
+        this.callbacks.current?.onSegmentPrefetched?.({
+          index: frame.index ?? 0,
+          source: frame.source ?? 'tts',
+          audio_url: frame.audio_url ?? null,
+          long_pauses: frame.long_pauses,
         });
         break;
       case 'finished':
@@ -654,9 +706,9 @@ export class LiveDriver {
   private async startMic(): Promise<void> {
     if (this.micEnabled) return;
     try {
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, sampleRate: { ideal: SAMPLE_RATE }, echoCancellation: true, noiseSuppression: true },
-      });
+      this.mediaStream = await navigator.mediaDevices.getUserMedia(
+        this.micConstraints(SAMPLE_RATE, { echoCancellation: true, noiseSuppression: true }),
+      );
       const ctx = this.ensureAudioCtx();
       if (!ctx) throw new Error('AudioContext unavailable');
       if (ctx.state !== 'running') await ctx.resume().catch(() => undefined);

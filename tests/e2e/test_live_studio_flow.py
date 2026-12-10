@@ -22,6 +22,19 @@ import sys
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+
+def _write_silence_wav(path, seconds: float = 1.0, rate: int = 24000) -> None:
+    """写一个静音参考音频，让角色能在音色库里解析到。"""
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x00" * int(rate * seconds))
+
+
 class _StubEngine:
     """Minimal TTS stub: returns 1s of 24kHz silence as WAV bytes."""
     sample_rate = 24000
@@ -55,6 +68,8 @@ class _StubEngine:
 def _make_app(tmpdir: Path, asr_enabled: bool = False):
     """Build an app whose local engine is stubbed out."""
     from tts_service.server import create_app
+    # TTS 角色必须在音色库里解析到，否则演播会按“缺音色”拦下（和线上一致）。
+    _write_silence_wav(tmpdir / "voices" / "Bowen.wav")
     config_path = tmpdir / "config.yaml"
     config_path.write_text(f"""
 model:
@@ -418,6 +433,85 @@ class LiveStudioE2ETests(unittest.TestCase):
                     starts = [f for f in frames if f["type"] == "segment_start"]
                     self.assertEqual([f["source"] for f in starts], ["live", "tts"])
                     self.assertIn("finished", [f["type"] for f in frames])
+            finally:
+                restore()
+
+    def test_finish_recording_can_adopt_asr_transcript(self):
+        """现场演绎：对齐不达标也能强行通过，并用识别结果覆盖原稿。"""
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+
+        from tts_service.live.asr_engine import ASRResult
+
+        spoken = "其实我认为模板和框架的差别没那么重要关键看你怎么用"
+
+        class _FakeASR:
+            def __init__(self, _cfg):
+                self._ready = True
+                self._calls = 0
+
+            @property
+            def is_ready(self):
+                return self._ready
+
+            @property
+            def is_warming(self):
+                return False
+
+            @property
+            def progress(self):
+                return {
+                    "status": "ready", "progress": 1.0, "downloaded_bytes": 0,
+                    "total_bytes": 0, "message": "ready", "error": None,
+                }
+
+            def start_warmup(self):
+                return True
+
+            async def transcribe_chunk(self, _pcm):
+                self._calls += 1
+                # 只第一块出字，避免同一句被拼两遍（这里只关心“回写原稿”）。
+                return ASRResult(text=spoken if self._calls == 1 else "", audio_ms=1000)
+
+        with patch("tts_service.live.asr_engine.EmbeddedASR", _FakeASR):
+            app, restore = _make_app(self.tmpdir, asr_enabled=True)
+            try:
+                with TestClient(app) as client:
+                    resp = client.post("/api/live/start", json={
+                        "text": "Aaron: 这段原稿跟实际说的完全不一样。\nBowen: 下一段。",
+                    })
+                    self.assertEqual(resp.status_code, 200)
+                    sid = resp.json()["session_id"]
+
+                    speech_frame = b"\x40\x1f" * 4096
+                    done = None
+                    with client.websocket_connect(f"/ws/live/{sid}") as ws:
+                        recording = False
+                        for _ in range(200):
+                            msg = ws.receive()
+                            if msg.get("bytes") is not None:
+                                continue
+                            frame = json.loads(msg["text"])
+                            if frame["type"] == "state" and frame["state"] == "RECORDING":
+                                recording = True
+                                # 约 5 秒人声，凑满一个 ASR 分块。
+                                for _ in range(20):
+                                    ws.send_bytes(speech_frame)
+                                ws.send_text(json.dumps({
+                                    "type": "record_done", "index": 0, "adopt_asr": True,
+                                }))
+                            elif frame["type"] == "segment_done" and frame.get("index") == 0:
+                                done = frame
+                                break
+                            elif frame["type"] == "error":
+                                self.fail(f"unexpected error: {frame}")
+                        self.assertTrue(recording, "没有进入录音状态")
+
+                    self.assertIsNotNone(done, "没有收到第 1 段的 segment_done")
+                    self.assertEqual(done["text"], spoken, "服务端应把识别结果回写原稿")
+                    detail = client.get(f"/api/live/{sid}").json()
+                    self.assertEqual(detail["segments"][0]["text"], spoken)
+                    self.assertEqual(detail["segments"][0]["status"], "recorded")
             finally:
                 restore()
 

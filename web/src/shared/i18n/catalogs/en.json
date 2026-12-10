@@ -3929,6 +3929,75 @@
   "@yovoice.live.segmentDone": {
     "defaultMessage": "Segment {n} done"
   },
+  "@yovoice.live.voiceBindings": {
+    "defaultMessage": "Role voice bindings"
+  },
+  "@yovoice.live.voiceBindingsHint": {
+    "defaultMessage": "Optional: bind a script role to a specific voice. Leave empty to use the character/voice library default."
+  },
+  "@yovoice.live.voiceBindingAuto": {
+    "defaultMessage": "Auto"
+  },
+  "@yovoice.live.longPauseCount": {
+    "defaultMessage": "{n} long mid-sentence pause(s)"
+  },
+  "@yovoice.live.longPauseHint": {
+    "defaultMessage": "Detected mid-sentence pauses: {list}. Click to review and fix"
+  },
+  "@yovoice.live.longPauseTitle": {
+    "defaultMessage": "Fix long mid-sentence pauses"
+  },
+  "@yovoice.live.longPauseBody": {
+    "defaultMessage": "Segment {n} has {list} of internal silence (over 1.2s). Compressing shortens it to about 0.5s with faint room tone, without re-synthesizing. Continue?"
+  },
+  "@yovoice.live.longPauseConfirm": {
+    "defaultMessage": "Compress pauses"
+  },
+  "@yovoice.live.compressing": {
+    "defaultMessage": "Compressing pauses in segment {n}…"
+  },
+  "@yovoice.live.pausesCompressed": {
+    "defaultMessage": "Segment {n} pauses compressed, {s}s shorter"
+  },
+  "@yovoice.live.compressFailed": {
+    "defaultMessage": "Segment {n} compression failed: {reason}"
+  },
+  "@yovoice.live.regenerate": {
+    "defaultMessage": "Regenerate this segment"
+  },
+  "@yovoice.live.regenerateHint": {
+    "defaultMessage": "Regenerate only this segment"
+  },
+  "@yovoice.live.regenerateMissing": {
+    "defaultMessage": "The voice “{name}” is missing. Upload it, then generate."
+  },
+  "@yovoice.live.regenerateDriving": {
+    "defaultMessage": "Regenerate this segment and continue from here"
+  },
+  "@yovoice.live.regenerating": {
+    "defaultMessage": "Regenerating segment {n}…"
+  },
+  "@yovoice.live.regenerated": {
+    "defaultMessage": "Segment {n} regenerated"
+  },
+  "@yovoice.live.regenerateFailed": {
+    "defaultMessage": "Failed to regenerate segment {n}: {reason}"
+  },
+  "@yovoice.live.regeneratedRestart": {
+    "defaultMessage": "Segment {n} regenerated; replaying from here…"
+  },
+  "@yovoice.live.rerecord": {
+    "defaultMessage": "Re-record this segment"
+  },
+  "@yovoice.live.rerecordHint": {
+    "defaultMessage": "Re-record from this segment (this and later segments replay)"
+  },
+  "@yovoice.live.playSegment": {
+    "defaultMessage": "Play this segment"
+  },
+  "@yovoice.live.pauseSegment": {
+    "defaultMessage": "Pause playback"
+  },
   "@yovoice.live.status.pending": {
     "defaultMessage": "Queued"
   },
@@ -3973,6 +4042,15 @@
   },
   "@yovoice.live.micActive": {
     "defaultMessage": "Microphone on"
+  },
+  "@yovoice.live.micLabel": {
+    "defaultMessage": "Microphone"
+  },
+  "@yovoice.live.micDefault": {
+    "defaultMessage": "System default microphone"
+  },
+  "@yovoice.live.micUnnamed": {
+    "defaultMessage": "Microphone {n}"
   },
   "@yovoice.live.alignment": {
     "defaultMessage": "Alignment {percent}%"
@@ -4060,5 +4138,8 @@
   },
   "@yovoice.live.insecure": {
     "defaultMessage": "Microphone needs HTTPS. Open https://{host}:8443"
+  },
+  "@yovoice.live.finishWithAsr": {
+    "defaultMessage": "Finish and use transcript"
   }
 }

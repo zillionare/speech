@@ -3929,6 +3929,75 @@
   "@yovoice.live.segmentDone": {
     "defaultMessage": "第 {n} 段已完成"
   },
+  "@yovoice.live.voiceBindings": {
+    "defaultMessage": "角色音色綁定"
+  },
+  "@yovoice.live.voiceBindingsHint": {
+    "defaultMessage": "可選：把劇本角色綁定到指定音色；留空則沿用角色庫 / 音色庫的預設解析。"
+  },
+  "@yovoice.live.voiceBindingAuto": {
+    "defaultMessage": "自動"
+  },
+  "@yovoice.live.longPauseCount": {
+    "defaultMessage": "{n} 處句內長停頓"
+  },
+  "@yovoice.live.longPauseHint": {
+    "defaultMessage": "偵測到句內長停頓：{list}。點此查看並處理"
+  },
+  "@yovoice.live.longPauseTitle": {
+    "defaultMessage": "處理句內長停頓"
+  },
+  "@yovoice.live.longPauseBody": {
+    "defaultMessage": "第 {n} 段偵測到 {list} 的句內停頓（超過 1.2 秒）。壓縮會把它縮短到約 0.5 秒，並保留輕微底噪，不會重新合成。是否繼續？"
+  },
+  "@yovoice.live.longPauseConfirm": {
+    "defaultMessage": "壓縮停頓"
+  },
+  "@yovoice.live.compressing": {
+    "defaultMessage": "正在壓縮第 {n} 段的停頓…"
+  },
+  "@yovoice.live.pausesCompressed": {
+    "defaultMessage": "第 {n} 段已壓縮停頓，共縮短 {s} 秒"
+  },
+  "@yovoice.live.compressFailed": {
+    "defaultMessage": "第 {n} 段壓縮失敗：{reason}"
+  },
+  "@yovoice.live.regenerate": {
+    "defaultMessage": "重新產生該段"
+  },
+  "@yovoice.live.regenerateHint": {
+    "defaultMessage": "只重新產生這一段"
+  },
+  "@yovoice.live.regenerateMissing": {
+    "defaultMessage": "音色「{name}」還沒上傳，補傳後即可產生"
+  },
+  "@yovoice.live.regenerateDriving": {
+    "defaultMessage": "重新產生這一段，並從這一段繼續演播"
+  },
+  "@yovoice.live.regenerating": {
+    "defaultMessage": "正在重新產生第 {n} 段…"
+  },
+  "@yovoice.live.regenerated": {
+    "defaultMessage": "第 {n} 段已重新產生"
+  },
+  "@yovoice.live.regenerateFailed": {
+    "defaultMessage": "第 {n} 段產生失敗：{reason}"
+  },
+  "@yovoice.live.regeneratedRestart": {
+    "defaultMessage": "第 {n} 段已重新產生，正從這一段重演…"
+  },
+  "@yovoice.live.rerecord": {
+    "defaultMessage": "重錄這一段"
+  },
+  "@yovoice.live.rerecordHint": {
+    "defaultMessage": "從這一段重新錄製（這一段及之後會重演）"
+  },
+  "@yovoice.live.playSegment": {
+    "defaultMessage": "播放這一段"
+  },
+  "@yovoice.live.pauseSegment": {
+    "defaultMessage": "暫停播放"
+  },
   "@yovoice.live.status.pending": {
     "defaultMessage": "待播"
   },
@@ -3973,6 +4042,15 @@
   },
   "@yovoice.live.micActive": {
     "defaultMessage": "麥克風已開啟"
+  },
+  "@yovoice.live.micLabel": {
+    "defaultMessage": "麥克風"
+  },
+  "@yovoice.live.micDefault": {
+    "defaultMessage": "系統預設麥克風"
+  },
+  "@yovoice.live.micUnnamed": {
+    "defaultMessage": "麥克風 {n}"
   },
   "@yovoice.live.alignment": {
     "defaultMessage": "對齊度 {percent}%"
@@ -4060,5 +4138,8 @@
   },
   "@yovoice.live.insecure": {
     "defaultMessage": "麥克風需要 HTTPS，請開啟 https://{host}:8443"
+  },
+  "@yovoice.live.finishWithAsr": {
+    "defaultMessage": "按識別結果通過"
   }
 }

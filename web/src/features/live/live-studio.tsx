@@ -8,11 +8,13 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useTranslator } from '@astryxdesign/core/i18n';
-import { Download, Mic, Pause, Play, Plus, Square, Volume2 } from 'lucide-react';
+import { Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Volume2 } from 'lucide-react';
 import { AppDialog } from '../../shared/ui/app-dialog';
+import { Selector } from '../../shared/selector';
 import {
-  deleteLiveSession, exportLiveSession, getLiveSession, listLiveSessions, prefetchLiveTts,
-  startLiveSession, updateLiveSegment,
+  compressLivePauses, deleteLiveSession, exportLiveSession, generateLiveSegment, getLiveSession,
+  listAvailableVoices, listLiveSessions,
+  prefetchLiveTts, startLiveSession, updateLiveSegment,
   type LiveAsrStatus, type LiveChapter, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
 } from './live-api';
 import { LiveDriver, type LiveDriverCallbacks } from './live-driver';
@@ -20,6 +22,16 @@ import { registerLiveSessionActions, setLiveSessions } from './live-sessions-sto
 
 const PREVIEW_FILENAME = 'live-studio.wav';
 const CHAPTER_FILENAME = 'live-studio.m4a';
+const MIC_STORAGE_KEY = 'yovoice-live-mic-device';
+
+// 输入设备列表：权限授予前 label 为空、deviceId 也是空串，此时无法区分设备，
+// 先过滤掉；授权后由调用方刷新一次，得到可用的 ID 与名称。
+function listMicDevices(): Promise<MediaDeviceInfo[]> {
+  if (!navigator.mediaDevices?.enumerateDevices) return Promise.resolve([]);
+  return navigator.mediaDevices.enumerateDevices()
+    .then(devices => devices.filter(device => device.kind === 'audioinput' && !!device.deviceId))
+    .catch(() => []);
+}
 
 function formatTimestamp(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
@@ -40,17 +52,48 @@ function download(url: string, filename: string): void {
   anchor.remove();
 }
 
-// 从脚本里抽出出现过的说话人（忽略大小写去重），供新建时选择“真人演播角色”。
+// 从脚本里抽出出现过的说话人（忽略大小写去重），供新建时选择“真人演播角色”和音色绑定。
+// 规则与后端 parse_script 对齐：正文里的「就进入第二步：……」不是角色。
+// - 半角 `Name: text` 可以是任意名字（后端同样宽松）；
+// - 全角 `Name：text` 只认已知角色名，或长度 ≤6、不含空格与标点/数字的短名字。
+const FULL_WIDTH_NAME_MAX = 6;
+const FULL_WIDTH_NAME_FORBIDDEN = /[0-9。，！？；、…—～·“”‘’《》【】()（）]/;
+
 function extractSpeakers(text: string): string[] {
-  const seen = new Map<string, string>();
-  for (const line of text.split(/\r?\n/)) {
+  const lines = text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith('#') && !line.startsWith('<!--'));
+
+  const known = new Set<string>();
+  for (const line of lines) {
     const match = line.match(/^([^:\n]{1,80}):\s*(.+)$/);
-    if (!match) continue;
-    const name = match[1].trim();
+    if (match) known.add(match[1].trim().toLowerCase());
+  }
+
+  const seen = new Map<string, string>();
+  const add = (name: string): void => {
     const key = name.toLowerCase();
-    if (!seen.has(key)) seen.set(key, name);
+    if (key && !seen.has(key)) seen.set(key, name);
+  };
+  for (const line of lines) {
+    const half = line.match(/^([^:\n]{1,80}):\s*(.+)$/);
+    if (half) { add(half[1].trim()); continue; }
+    const full = line.match(/^([^：\n]{1,20})：\s*(.+)$/);
+    if (!full) continue;
+    const name = full[1].trim();
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    const valid = known.has(lower)
+      || (name.length <= FULL_WIDTH_NAME_MAX && !/\s/.test(name) && !FULL_WIDTH_NAME_FORBIDDEN.test(name));
+    if (valid) add(name);
   }
   return [...seen.values()];
+}
+
+// 音色库里普通音色叫 “Elyn.normal”，绑定时显示成 “Elyn” 更容易认。
+function displayVoiceName(name: string | undefined): string {
+  return (name ?? '').replace(/\.normal$/i, '');
 }
 
 export function LiveStudio({ active = true }: { active?: boolean }) {
@@ -61,8 +104,10 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   // 就地编辑：仅用户点击段落时进入，服务端切段只更新选中项。
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const [editText, setEditText] = useState('');
+  // 段号与文本放在同一个状态里，避免“编辑器显示 A 段、写回却落到 B 段”。
+  const [editing, setEditing] = useState<{ index: number; text: string } | null>(null);
+  const editingIndex = editing ? editing.index : null;
+  const editText = editing ? editing.text : '';
   const [runState, setRunState] = useState('IDLE');
   const [hint, setHint] = useState('');
   const [hintIsError, setHintIsError] = useState(false);
@@ -72,6 +117,11 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [recordScript, setRecordScript] = useState<{ index: number; text: string } | null>(null);
   const [alignment, setAlignment] = useState<number | null>(null);
   const [micActive, setMicActive] = useState(false);
+  // 输入设备：默认用系统麦克风（空串），用户选择后跨会话记住。
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micDeviceId, setMicDeviceId] = useState<string>(() => {
+    try { return localStorage.getItem(MIC_STORAGE_KEY) ?? ''; } catch { return ''; }
+  });
   // 抢话（真重叠）：按住“抢话”时 AI 继续低声说，人声录成 overlay 轨。
   const [interruptActive, setInterruptActive] = useState(false);
   // AI 是否真的在出声；状态 AI_SPEAKING 会早于音频到达，抢话按钮要以它为准。
@@ -79,6 +129,15 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [previewMode, setPreviewMode] = useState(false);
   const [starting, setStarting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  // 单段重新生成：记录正在补的那一条，避免重复点击与并发请求。
+  const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(null);
+  // 句内长停顿：先弹确认，用户同意后才压缩。
+  const [pauseConfirmIndex, setPauseConfirmIndex] = useState<number | null>(null);
+  const [compressingIndex, setCompressingIndex] = useState<number | null>(null);
+  // 正在试听/播放的单段（每段的三角键与“已生成”状态合并后由它驱动图标）。
+  const [playingAudioIndex, setPlayingAudioIndex] = useState<number | null>(null);
+  // 最近一次文本同步：点击“重新生成该条”前先等它落库，避免旧文本被重新朗读。
+  const editSyncRef = useRef<Promise<unknown> | null>(null);
   const [hasFinal, setHasFinal] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -86,6 +145,9 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
   const [newLiveSpeaker, setNewLiveSpeaker] = useState('');
+  // 新建时的角色 → 音色绑定（键统一小写）。空表示沿用角色库/音色库的默认解析。
+  const [voiceBindings, setVoiceBindings] = useState<Record<string, string>>({});
+  const [voiceChoices, setVoiceChoices] = useState<string[]>([]);
   const [missingVoices, setMissingVoices] = useState<string[]>([]);
   const [chapters, setChapters] = useState<LiveChapter[]>([]);
   const [totalSeconds, setTotalSeconds] = useState(0);
@@ -97,10 +159,15 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const importInputRef = useRef<HTMLInputElement>(null);
   const playbackRef = useRef<HTMLAudioElement>(null);
   const previewRef = useRef<HTMLAudioElement>(null);
+  // 每段一个隐藏的 audio，三角键直接控制它；不再渲染浏览器原生播放器。
+  const segmentAudioRefs = useRef(new Map<number, HTMLAudioElement>());
   const handlersRef = useRef<LiveDriverCallbacks | null>(null);
   const segmentsRef = useRef<LiveSegment[]>([]);
   const selectedIndexRef = useRef<number | null>(null);
   const editTextRef = useRef('');
+  // 正在编辑的段号与它对应的文本必须成对保存：否则切换段/客户端自动推进时，
+  // 防抖或失焦触发的一次写回会把这一段的文字写进另一段（表现为整句重复）。
+  const editTargetRef = useRef<number | null>(null);
   const editAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const editTimer = useRef<number | null>(null);
   const previewActiveRef = useRef(false);
@@ -140,6 +207,37 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
 
   const closeDriver = useCallback(() => { driverRef.current?.close(); driverRef.current = null; }, []);
 
+  // 列举输入设备。devicechange 时也刷新，插拔 USB 麦克风不必重开页面。
+  const refreshMicDevices = useCallback(() => {
+    void listMicDevices().then(setMicDevices);
+  }, []);
+  useEffect(() => {
+    refreshMicDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', refreshMicDevices);
+    return () => { navigator.mediaDevices?.removeEventListener?.('devicechange', refreshMicDevices); };
+  }, [refreshMicDevices]);
+
+  // 选中的设备若已拔掉（列表里找不到），回退到系统默认，避免开始演播时报 OverconstrainedError。
+  useEffect(() => {
+    if (!micDeviceId || micDevices.length === 0) return;
+    if (micDevices.some(device => device.deviceId === micDeviceId)) return;
+    setMicDeviceId('');
+  }, [micDeviceId, micDevices]);
+
+  const chooseMicDevice = useCallback((deviceId: string) => {
+    setMicDeviceId(deviceId);
+    try { localStorage.setItem(MIC_STORAGE_KEY, deviceId); } catch { /* 存储不可用时只在本次生效 */ }
+    driverRef.current?.setMicDevice(deviceId);
+  }, []);
+
+  const micOptions = useMemo(() => [{
+    value: '',
+    label: t('@yovoice.live.micDefault'),
+  }, ...micDevices.map((device, index) => ({
+    value: device.deviceId,
+    label: device.label || t('@yovoice.live.micUnnamed', { n: index + 1 }),
+  }))], [micDevices, t]);
+
   // 停止试听：清空队列、复位播放元素。
   const stopPreview = useCallback(() => {
     previewActiveRef.current = false;
@@ -155,6 +253,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const loadSession = useCallback(async (sid: string) => {
     closeDriver();
     stopPreview();
+    segmentAudioRefs.current.forEach(element => element.pause());
+    setPlayingAudioIndex(null);
     try {
       const data = await getLiveSession(sid);
       const first = data.segments[0];
@@ -166,9 +266,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setPlayheadSeconds(0);
       setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
-      setEditingIndex(null);
-      setEditText(first ? first.text : '');
-      editTextRef.current = first ? first.text : '';
+      beginEdit(first ? first.index : null, first ? first.text : '');
       setHasFinal(!!data.has_final);
       setAsrStatus({});
       setAsrPartial('');
@@ -211,33 +309,59 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   // 卸载时收尾，避免遗留连接、采集与播放。
   useEffect(() => () => { driverRef.current?.close(); driverRef.current = null; previewRef.current?.pause(); }, []);
 
-  const driving = runState === 'AI_SPEAKING' || runState === 'RECORDING' || runState === 'PAUSED';
+  // GENERATING：这一段还没生成好，前台在等后台；仍算“演播中”，避免误点成重连。
+  const driving = runState === 'AI_SPEAKING' || runState === 'RECORDING' || runState === 'PAUSED'
+    || runState === 'GENERATING';
   const previewable = segments.some(segment => !!segment.audio_url);
 
   function ensureDriver(): LiveDriver | null {
     if (!sessionId || !playbackRef.current) return null;
     if (!driverRef.current) {
-      driverRef.current = new LiveDriver({ sessionId, audio: playbackRef.current, translate: t, callbacks: handlersRef });
+      driverRef.current = new LiveDriver({ sessionId, audio: playbackRef.current, translate: t, callbacks: handlersRef, micDeviceId });
     }
     return driverRef.current;
   }
 
-  function resetFrom(index: number): void {
-    setSegments(list => list.map(segment => segment.index >= index ? { ...segment, status: 'pending', audio_url: null } : segment));
-    setSelectedIndex(index);
-    setEditingIndex(null);
-    const segment = segmentsRef.current.find(item => item.index === index);
-    const text = segment ? segment.text : '';
-    setEditText(text);
+  // 编辑状态只有一个入口：段号与文本同时写入，任何时刻都不会错位。
+  function beginEdit(index: number | null, text = '', openEditor = false): void {
     editTextRef.current = text;
+    editTargetRef.current = index;
+    setEditing(index === null || !openEditor ? null : { index, text });
+  }
+
+  // 编辑器里的每次输入：只有当前行自己的输入才生效。
+  function setEditValue(index: number, value: string): void {
+    if (editTargetRef.current !== null && editTargetRef.current !== index) return;
+    editTextRef.current = value;
+    editTargetRef.current = index;
+    setEditing(current => (current && current.index === index ? { ...current, text: value } : current));
+  }
+
+  function resetFrom(index: number, keepAudio = false): void {
+    // 先把正在编辑的内容写回它自己的段，再切段：切段会重置 editTextRef，
+    // 顺序反了会丢掉这次编辑。
+    flushEditSync();
+    if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
+    // 重演会清掉这一段的音频，正在试听的三角键也要一起复位。
+    segmentAudioRefs.current.forEach(element => element.pause());
+    setPlayingAudioIndex(null);
+    if (!keepAudio) {
+      setSegments(list => list.map(segment => segment.index >= index ? { ...segment, status: 'pending', audio_url: null } : segment));
+      // 服务端同时会删掉合并产物（final.wav / m4a / 章节），旧下载入口必须一起失效。
+      setHasFinal(false);
+      setExportFiles(null);
+    }
+    setSelectedIndex(index);
+    const segment = segmentsRef.current.find(item => item.index === index);
+    beginEdit(index, segment ? segment.text : '');
     setAsrPartial('');
   }
 
-  function requestRestart(index: number): void {
+  function requestRestart(index: number, keepAudio = false): void {
     const driver = driverRef.current;
     if (!driver || !driver.isOpen()) return;
-    driver.requestRestart(index);
-    resetFrom(index);
+    driver.requestRestart(index, !keepAudio);
+    resetFrom(index, keepAudio);
     setHint(t('@yovoice.live.restarting', { n: index + 1 }));
     setHintIsError(false);
   }
@@ -245,37 +369,135 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   // 点击分段：演播中点击其他段即从该段重录，否则选中该段并直接在原位置编辑。
   function selectSegment(index: number, fromServer = false): void {
     if (!fromServer && driving && index !== selectedIndex) { requestRestart(index); return; }
-    // 切换到别的段前先把未同步的编辑写回，避免丢失。
+    // 切换到别的段前先把未同步的编辑写回，避免丢失（写回的是原来那一段）。
     if (index !== selectedIndexRef.current) flushEditSync();
     setSelectedIndex(index);
     const segment = segmentsRef.current.find(item => item.index === index);
-    const text = segment ? segment.text : '';
-    setEditText(text);
-    editTextRef.current = text;
+    beginEdit(index, segment ? segment.text : '', !fromServer);
     if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
     setAsrPartial('');
-    // 服务端自动切段只做高亮，用户点击才进入编辑。
-    setEditingIndex(fromServer ? null : index);
   }
 
-  // 编辑防抖 2 秒后同步，失焦立即同步。
-  function scheduleEditSync(value: string): void {
+  // 编辑防抖 2 秒后同步，失焦立即同步。index 必须跟着文本一起带过来，
+  // 避免“文字是上一段的、段号已经是下一段的”这种错位写回。
+  function scheduleEditSync(index: number, value: string): void {
+    if (editTargetRef.current !== null && editTargetRef.current !== index) return;
     editTextRef.current = value;
+    editTargetRef.current = index;
     if (editTimer.current !== null) window.clearTimeout(editTimer.current);
-    editTimer.current = window.setTimeout(() => { editTimer.current = null; flushEditSync(); }, 2000);
+    editTimer.current = window.setTimeout(() => { editTimer.current = null; flushEditSync(index); }, 2000);
   }
 
-  function flushEditSync(): void {
+  // targetIndex 由调用方显式给出（失焦时就是那一行自己的段号）；不给则用
+  // 当前编辑目标。目标与文本不匹配时宁可不写，也不能写串段。
+  function flushEditSync(targetIndex?: number): void {
     if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
-    const index = selectedIndexRef.current;
-    if (index === null || !sessionId) return;
+    const index = targetIndex ?? editTargetRef.current;
+    if (index === null || index === undefined || !sessionId) return;
+    if (editTargetRef.current !== null && editTargetRef.current !== index) return;
     const text = editTextRef.current.trim();
     const segment = segmentsRef.current.find(item => item.index === index);
     if (!segment || segment.text === text) return;
-    setSegments(list => list.map(item => item.index === index ? { ...item, text } : item));
-    void updateLiveSegment(sessionId, index, text).catch(() => undefined);
-    setHint(t('@yovoice.live.segmentUpdated', { n: index + 1 }));
+    // AI 段改词后旧音频作废：本地先回到「待播」，行尾会出现单条重新生成按钮。
+    setSegments(list => list.map(item => item.index === index
+      ? {
+        ...item,
+        text,
+        ...(item.source === 'tts' ? { status: 'pending' as const, audio_url: null } : {}),
+      }
+      : item));
+    // 带上“客户端以为的当前文本”：服务端据此拒绝过期/错位的写回，
+    // 宁可不写，也不能把一段的文字写到另一段上。
+    editSyncRef.current = updateLiveSegment(sessionId, index, text, segment.text)
+      .then(() => {
+        setHint(t('@yovoice.live.segmentUpdated', { n: index + 1 }));
+        setHintIsError(false);
+      })
+      .catch(() => {
+        setHint(t('@yovoice.live.segmentConflict', { n: index + 1 }));
+        setHintIsError(true);
+        // 写回被拒：以服务端为准把这一行恢复回去，避免界面继续显示错文本。
+        void getLiveSession(sessionId).then(data => {
+          const server = data.segments.find(item => item.index === index);
+          if (!server) return;
+          setSegments(list => list.map(item => item.index === index
+            ? { ...item, text: server.text, status: server.status, audio_url: server.audio_url }
+            : item));
+          applyTimeline(data);
+        }).catch(() => undefined);
+      });
+  }
+
+  // 文本改动作废音频后（状态回到「待播」），只补这一条的音频，不整场重来。
+  // 演播中也可以补：这一段已经播过（或正在播）时，生成完从这一段重演，
+  // 否则新音频永远听不到。
+  async function handleRegenerateSegment(index: number): Promise<void> {
+    if (!sessionId || regeneratingIndex !== null) return;
+    setRegeneratingIndex(index);
+    setHint(t('@yovoice.live.regenerating', { n: index + 1 }));
     setHintIsError(false);
+    segmentAudioRefs.current.get(index)?.pause();
+    try {
+      // 刚失焦触发的文本同步可能还在路上：等它落库，否则会按旧文本重新朗读。
+      if (editSyncRef.current) {
+        await editSyncRef.current;
+        editSyncRef.current = null;
+      }
+      const data = await generateLiveSegment(sessionId, index);
+      setSegments(list => list.map(item => item.index === index ? {
+        ...item,
+        status: data.status,
+        audio_url: data.audio_url,
+        start_seconds: data.start_seconds,
+        long_pauses: data.long_pauses ?? [],
+      } : item));
+      setTotalSeconds(data.total_seconds);
+      const current = activeAudioIndexRef.current;
+      if (driving && current !== null && index <= current) {
+        // 演播已经走过这一段：从这里重播（保留刚生成的音频，不再删一遍）。
+        requestRestart(index, true);
+        setHint(t('@yovoice.live.regeneratedRestart', { n: index + 1 }));
+      } else {
+        setHint(t('@yovoice.live.regenerated', { n: index + 1 }));
+      }
+    } catch (error) {
+      setHint(t('@yovoice.live.regenerateFailed', { n: index + 1, reason: (error as Error).message }));
+      setHintIsError(true);
+    } finally {
+      setRegeneratingIndex(null);
+    }
+  }
+
+  // 句内长停顿：只提示，用户确认后才调用压缩。
+  async function handleCompressPauses(index: number): Promise<void> {
+    if (!sessionId || compressingIndex !== null) return;
+    setPauseConfirmIndex(null);
+    setCompressingIndex(index);
+    setHint(t('@yovoice.live.compressing', { n: index + 1 }));
+    setHintIsError(false);
+    segmentAudioRefs.current.get(index)?.pause();
+    try {
+      const data = await compressLivePauses(sessionId, index);
+      setSegments(list => list.map(item => item.index === index ? {
+        ...item,
+        status: 'generated',
+        audio_url: data.audio_url,
+        long_pauses: data.long_pauses ?? [],
+      } : item));
+      setHint(t('@yovoice.live.pausesCompressed', {
+        n: index + 1,
+        s: (data.removed_ms / 1000).toFixed(1),
+      }));
+      setHintIsError(false);
+    } catch (error) {
+      setHint(t('@yovoice.live.compressFailed', {
+        n: index + 1,
+        reason: (error as Error).message,
+      }));
+      setHintIsError(true);
+    } finally {
+      setCompressingIndex(null);
+    }
   }
 
   async function refreshSessions(): Promise<LiveSession[]> {
@@ -294,9 +516,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     activeAudioIndexRef.current = null;
     setExportFiles(null);
     setSelectedIndex(null);
-    setEditingIndex(null);
-    setEditText('');
-    editTextRef.current = '';
+    beginEdit(null, '');
     setRunState('IDLE');
     setAsrStatus({});
     setAsrPartial('');
@@ -326,13 +546,25 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     }
   }
 
+  // 新建时的“角色 → 音色”绑定：空字符串表示回到自动解析。
+  function setVoiceBinding(name: string, voice: string): void {
+    const key = name.trim().toLowerCase();
+    if (!key) return;
+    setVoiceBindings(prev => {
+      const next = { ...prev };
+      if (voice) next[key] = voice;
+      else delete next[key];
+      return next;
+    });
+  }
+
   async function handleCreate(): Promise<void> {
     const text = newText.trim();
     if (!text) { setCreateError(t('@yovoice.live.needScript')); return; }
     setCreating(true);
     setCreateError('');
     try {
-      const data = await startLiveSession(text, newTitle.trim(), newLiveSpeaker ? [newLiveSpeaker] : []);
+      const data = await startLiveSession(text, newTitle.trim(), newLiveSpeaker ? [newLiveSpeaker] : [], voiceBindings);
       closeDriver();
       stopPreview();
       const first = data.segments[0];
@@ -344,9 +576,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setPlayheadSeconds(0);
       setExportFiles(null);
       setSelectedIndex(first ? first.index : null);
-      setEditingIndex(null);
-      setEditText(first ? first.text : '');
-      editTextRef.current = first ? first.text : '';
+      beginEdit(first ? first.index : null, first ? first.text : '');
       setHasFinal(false);
       setAsrStatus(data.asr ?? {});
       setAsrPartial('');
@@ -392,10 +622,65 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setHintIsError(false);
       try { await driver.requestMicPermission(); }
       catch (error) { setHint(t('@yovoice.live.micDenied', { reason: (error as Error).message })); setHintIsError(true); return; }
+      // 授权后才拿得到带 deviceId/label 的设备列表，这时刷新才能让下拉真正可选。
+      refreshMicDevices();
     }
     setStarting(true);
     void prefetchLiveTts(sessionId).catch(() => undefined);
     driver.connect();
+  }
+
+  // 真人段重录：演播中直接 restart_from；未演播（含已结束）则从这里重开一条
+  // WS，服务端只丢弃这一段及之后的音频，前面的成果保留。
+  async function handleRerecordSegment(index: number): Promise<void> {
+    if (!sessionId) return;
+    if (driving) {
+      driverRef.current?.requestRestart(index);
+      return;
+    }
+    if (starting) return;
+    setStarting(true);
+    try {
+      const driver = ensureDriver();
+      if (!driver) return;
+      // 麦克风权限必须在这个点击手势里申请，否则连上后进不了 RECORDING。
+      await driver.prepareAudio();
+      if (segmentsRef.current.some(item => item.source === 'live' && item.index >= index)) {
+        setHint(t('@yovoice.live.requestMic'));
+        setHintIsError(false);
+        try {
+          await driver.requestMicPermission();
+        } catch (error) {
+          setHint(t('@yovoice.live.micDenied', { reason: (error as Error).message }));
+          setHintIsError(true);
+          return;
+        }
+        refreshMicDevices();
+      }
+      // 后面还有没配好音色的 AI 段时先拦住，免得演到一半报错。
+      const latest = await getLiveSession(sessionId).catch(() => null);
+      if (latest) {
+        setMissingVoices(latest.missing_voices ?? []);
+        applyTimeline(latest);
+        if (latest.segments.some(item => item.index >= index && item.status === 'missing')) {
+          const names = latest.segments
+            .filter(item => item.index >= index && item.status === 'missing')
+            .map(item => item.speaker || '—');
+          setHint(t('@yovoice.live.blockedByMissing', { names: [...new Set(names)].join('、') }));
+          setHintIsError(true);
+          return;
+        }
+      }
+      resetFrom(index);
+      setHint(t('@yovoice.live.restarting', { n: index + 1 }));
+      setHintIsError(false);
+      driver.connect(index);
+    } catch (error) {
+      setHint((error as Error).message);
+      setHintIsError(true);
+    } finally {
+      setStarting(false);
+    }
   }
 
   function handleTogglePause(): void {
@@ -441,8 +726,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     };
   }, [handleInterruptEnd, handleInterruptStart]);
 
-  function handleFinishRecording(): void {
-    driverRef.current?.sendRecordDone();
+  function handleFinishRecording(adoptAsr = false): void {
+    driverRef.current?.sendRecordDone(adoptAsr);
   }
 
   function playPreviewSegment(): void {
@@ -472,6 +757,19 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   function handleTogglePreview(): void {
     if (previewMode) stopPreview();
     else startPreview();
+  }
+
+  // 单段播放：三角键就是“已生成”的指示器，没有音频时禁用。
+  function toggleSegmentAudio(index: number): void {
+    const element = segmentAudioRefs.current.get(index);
+    if (!element) return;
+    if (playingAudioIndex === index) { element.pause(); return; }
+    if (previewMode) stopPreview();
+    if (playingAudioIndex !== null) segmentAudioRefs.current.get(playingAudioIndex)?.pause();
+    element.currentTime = 0;
+    setHint(t('@yovoice.live.previewSegment', { n: index + 1 }));
+    setHintIsError(false);
+    void element.play().catch(() => undefined);
   }
 
   async function handleExport(): Promise<void> {
@@ -510,12 +808,20 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   function stateLabel(state: string): string {
     switch (state) {
       case 'AI_SPEAKING': return t('@yovoice.live.state.aiSpeaking');
+      case 'GENERATING': return t('@yovoice.live.status.generating');
       case 'RECORDING': return t('@yovoice.live.state.recording');
       case 'PAUSED': return t('@yovoice.live.state.paused');
       case 'FINISHED': return t('@yovoice.live.state.finished');
       case 'ERROR': return t('@yovoice.live.state.error');
       default: return t('@yovoice.live.state.idle');
     }
+  }
+
+  // “已生成/已录制”不再单独显示：三角键可用本身就是就绪信号，
+  // 其余状态（待播/生成中/未录制/错误）仍保留文字，说明三角键为什么被禁用。
+  function statusBadge(segment: LiveSegment) {
+    if (segment.audio_url && (segment.status === 'generated' || segment.status === 'recorded')) return null;
+    return <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>;
   }
 
   // 抢话轨标记：让用户知道本段除了 AI 声还有自己插入的人声。
@@ -552,7 +858,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setTotalSeconds(data.total_seconds ?? 0);
       setChapters(data.chapters ?? []);
       const remote = new Map(data.segments.map(item => [item.index, item] as const));
-      const busy = ['AI_SPEAKING', 'RECORDING', 'PAUSED'].includes(runStateRef.current);
+      const busy = ['AI_SPEAKING', 'RECORDING', 'PAUSED', 'GENERATING'].includes(runStateRef.current);
       setSegments(list => list.map(item => {
         const next = remote.get(item.index);
         if (!next) return item;
@@ -569,7 +875,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   // 从角色库/音色库回到在线演播时刷新一次，新建的角色不必重建会话。
   useEffect(() => {
     if (!active || !sessionId) return;
-    if (runState === 'AI_SPEAKING' || runState === 'RECORDING' || runState === 'PAUSED') return;
+    if (runState === 'AI_SPEAKING' || runState === 'RECORDING' || runState === 'PAUSED'
+      || runState === 'GENERATING') return;
     void refreshSession(sessionId);
   }, [active, refreshSession, runState, sessionId]);
 
@@ -618,9 +925,25 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     onAlignment: ratio => setAlignment(ratio),
     onSegmentDone: frame => {
       const status: LiveSegmentStatus = frame.source === 'live' ? (frame.audio_url ? 'recorded' : 'missing') : 'generated';
-      setSegments(list => list.map(item => item.index === frame.index ? { ...item, status, audio_url: frame.audio_url } : item));
+      setSegments(list => list.map(item => item.index === frame.index
+        ? {
+          ...item,
+          status,
+          audio_url: frame.audio_url,
+          long_pauses: frame.long_pauses ?? [],
+          // 真人段“按识别结果通过”时，服务端会用 ASR 文本回写原稿；
+          // AI 段的文本由编辑器负责，这里不覆盖，避免和未落库的改动打架。
+          ...(frame.source === 'live' && frame.text ? { text: frame.text } : {}),
+        }
+        : item));
       setHint(t('@yovoice.live.segmentDone', { n: frame.index + 1 }));
       setHintIsError(false);
+    },
+    // 后台预生成完成：静默点亮该行（等人录音时后面的 AI 段也会陆续变“已生成”）。
+    onSegmentPrefetched: frame => {
+      setSegments(list => list.map(item => item.index === frame.index
+        ? { ...item, status: 'generated', audio_url: frame.audio_url, long_pauses: frame.long_pauses ?? [] }
+        : item));
     },
     onFinished: audioUrl => {
       setRunState('FINISHED');
@@ -639,8 +962,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setHintIsError(true);
       setStarting(false);
     },
-    onRestart: toIndex => {
-      resetFrom(toIndex);
+    onRestart: (toIndex, discard) => {
+      resetFrom(toIndex, !discard);
       setHint(t('@yovoice.live.restarted', { n: toIndex + 1 }));
       setHintIsError(false);
     },
@@ -672,6 +995,14 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const showAsr = !(asrState === 'disabled' || asrState === 'ready' || asrState === 'idle' || (asrStatus.enabled === false && asrState === 'idle'));
   const asrProgress = Math.max(0, Math.min(100, Number(asrStatus.progress ?? 0) * 100));
   const speakerOptions = useMemo(() => extractSpeakers(newText), [newText]);
+  // 新建对话框里可供绑定的 TTS 角色（真人角色由录音提供，不绑定音色）。
+  const bindableSpeakers = useMemo(
+    () => speakerOptions.filter(name => name.toLowerCase() !== newLiveSpeaker.toLowerCase()),
+    [speakerOptions, newLiveSpeaker],
+  );
+  useEffect(() => {
+    void listAvailableVoices().then(setVoiceChoices).catch(() => undefined);
+  }, []);
   const chapterGroups = useMemo(() => {
     const groups = new Map<number, LiveChapter[]>();
     for (const chapter of chapters) {
@@ -693,7 +1024,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
 
     <HStack className="live-toolbar" gap={2} vAlign="center" wrap="wrap">
       <Button size="sm" variant="primary" icon={<Play />} label={t('@yovoice.live.start')} data-testid="live-start" isDisabled={!canStart} isLoading={starting} onClick={() => void handleStart()} />
-      <Button size="sm" icon={runState === 'PAUSED' ? <Play /> : <Pause />} label={runState === 'PAUSED' ? t('@yovoice.live.resume') : t('@yovoice.live.pause')} data-testid="live-pause" isDisabled={!driving} onClick={handleTogglePause} />
+      <Button size="sm" icon={runState === 'PAUSED' ? <Play /> : <Pause />} label={runState === 'PAUSED' ? t('@yovoice.live.resume') : t('@yovoice.live.pause')} data-testid="live-pause" isDisabled={!driving || runState === 'GENERATING'} onClick={handleTogglePause} />
       <Button
         size="sm"
         icon={<Mic />}
@@ -707,9 +1038,29 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
         onPointerCancel={handleInterruptEnd}
       />
       {runState === 'AI_SPEAKING' && (playbackActive || interruptActive) ? <span className="eyebrow live-interrupt-tip" data-testid="live-interrupt-tip">{interruptActive ? t('@yovoice.live.interruptActive') : t('@yovoice.live.interruptHold')}</span> : null}
-      {runState === 'RECORDING' ? <Button size="sm" icon={<Square />} label={t('@yovoice.live.finishRecording')} data-testid="live-finish-record" onClick={handleFinishRecording} /> : null}
+      {runState === 'RECORDING' ? <Button size="sm" icon={<Square />} label={t('@yovoice.live.finishRecording')} data-testid="live-finish-record" onClick={() => handleFinishRecording()} /> : null}
+      {runState === 'RECORDING' ? (
+        <Button
+          size="sm"
+          icon={<Mic />}
+          label={t('@yovoice.live.finishWithAsr')}
+          data-testid="live-finish-record-adopt"
+          isDisabled={!asrPartial.trim()}
+          onClick={() => handleFinishRecording(true)}
+        />
+      ) : null}
       <Button size="sm" icon={<Volume2 />} label={previewMode ? t('@yovoice.live.previewStop') : t('@yovoice.live.preview')} data-testid="live-preview" isDisabled={!previewMode && !previewable} onClick={handleTogglePreview} />
       <Button size="sm" icon={<Download />} label={t('@yovoice.live.export')} data-testid="live-export" isDisabled={!canExport} isLoading={exporting} onClick={() => void handleExport()} />
+      {/* 多麦克风时选输入设备；只有默认设备时隐藏，避免工具栏多一个无意义的控件。 */}
+      {micDevices.length > 1 ? <Selector
+        label={t('@yovoice.live.micLabel')}
+        data-testid="live-mic-device"
+        size="sm"
+        width="14rem"
+        value={micDeviceId}
+        options={micOptions}
+        onChange={chooseMicDevice}
+      /> : null}
     </HStack>
 
     {missingVoices.length > 0 ? <p className="live-warning error" data-testid="live-missing-voices">{t('@yovoice.live.missingVoices', { names: missingVoices.join('、') })}</p> : null}
@@ -774,14 +1125,13 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                       rows={1}
                       value={editText}
                       data-testid={`live-seg-edit-${segment.index}`}
-                      onChange={event => { setEditText(event.target.value); scheduleEditSync(event.target.value); }}
-                      onBlur={() => { flushEditSync(); setEditingIndex(null); }}
+                      onChange={event => { setEditValue(segment.index, event.target.value); scheduleEditSync(segment.index, event.target.value); }}
+                      onBlur={() => { flushEditSync(segment.index); setEditing(null); }}
                       onKeyDown={event => {
                         if (event.key === 'Escape') {
                           const original = segmentsRef.current.find(item => item.index === segment.index)?.text ?? '';
                           if (editTimer.current !== null) { window.clearTimeout(editTimer.current); editTimer.current = null; }
-                          editTextRef.current = original;
-                          setEditText(original);
+                          setEditValue(segment.index, original);
                           event.currentTarget.blur();
                         } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                           event.currentTarget.blur();
@@ -789,7 +1139,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                       }}
                     />
                     {overlayBadge(segment)}
-                    <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
+                    {statusBadge(segment)}
                   </HStack>
                 ) : (
                   <button type="button" className="live-seg-main" data-testid={`live-segment-${segment.index}`} onClick={() => selectSegment(segment.index)}>
@@ -798,10 +1148,89 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                     <span className={`seg-tag ${segment.source}`}>{segment.source === 'live' ? t('@yovoice.live.source.live') : t('@yovoice.live.source.ai')}</span>
                     {overlayBadge(segment)}
                     <span className="seg-text">{segment.text}</span>
-                    <span className={`seg-status live-seg-status ${segment.status}`}>{statusLabel(segment.status)}</span>
+                    {statusBadge(segment)}
                   </button>
                 )}
-                {segment.audio_url ? <audio className="live-seg-audio" controls preload="none" src={segment.audio_url} data-testid={`live-segment-audio-${segment.index}`} onTimeUpdate={event => syncPlayhead(segment.index, event.currentTarget)} /> : null}
+                {segment.audio_url ? (
+                  <audio
+                    hidden
+                    preload="none"
+                    ref={element => {
+                      if (element) segmentAudioRefs.current.set(segment.index, element);
+                      else segmentAudioRefs.current.delete(segment.index);
+                    }}
+                    src={segment.audio_url}
+                    data-testid={`live-segment-audio-${segment.index}`}
+                    onTimeUpdate={event => syncPlayhead(segment.index, event.currentTarget)}
+                    onPlay={() => setPlayingAudioIndex(segment.index)}
+                    onPause={() => setPlayingAudioIndex(current => (current === segment.index ? null : current))}
+                    onEnded={() => setPlayingAudioIndex(current => (current === segment.index ? null : current))}
+                  />
+                ) : null}
+                {segment.long_pauses?.length ? (
+                  <button
+                    type="button"
+                    className="live-seg-pause-warn"
+                    data-testid={`live-segment-long-pause-${segment.index}`}
+                    aria-label={t('@yovoice.live.longPauseCount', { n: segment.long_pauses.length })}
+                    title={t('@yovoice.live.longPauseHint', {
+                      list: segment.long_pauses.map(pause => `${(pause.duration_ms / 1000).toFixed(1)}s`).join(' / '),
+                    })}
+                    disabled={compressingIndex !== null}
+                    onClick={() => setPauseConfirmIndex(segment.index)}
+                  >
+                    {compressingIndex === segment.index
+                      ? <RefreshCw size={13} className="spin" />
+                      : <Timer size={13} />}
+                    <span>{segment.long_pauses.length}</span>
+                  </button>
+                ) : null}
+                {segment.source === 'live' && !segment.audio_url ? null : (
+                  <button
+                    type="button"
+                    className="live-seg-play"
+                    data-testid={`live-segment-play-${segment.index}`}
+                    aria-label={playingAudioIndex === segment.index ? t('@yovoice.live.pauseSegment') : t('@yovoice.live.playSegment')}
+                    title={segment.audio_url
+                      ? playingAudioIndex === segment.index ? t('@yovoice.live.pauseSegment') : t('@yovoice.live.playSegment')
+                      : statusLabel(segment.status)}
+                    disabled={!segment.audio_url}
+                    onClick={() => toggleSegmentAudio(segment.index)}
+                  >
+                    {playingAudioIndex === segment.index
+                      ? <Pause size={14} fill="currentColor" />
+                      : <Play size={14} fill="currentColor" />}
+                  </button>
+                )}
+                {segment.source === 'live' ? (
+                  <button
+                    type="button"
+                    className="live-seg-regen"
+                    data-testid={`live-segment-rerecord-${segment.index}`}
+                    aria-label={t('@yovoice.live.rerecord')}
+                    title={t('@yovoice.live.rerecordHint')}
+                    disabled={starting || !sessionId}
+                    onClick={() => void handleRerecordSegment(segment.index)}
+                  >
+                    <Mic size={14} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="live-seg-regen"
+                    data-testid={`live-segment-regenerate-${segment.index}`}
+                    aria-label={t('@yovoice.live.regenerate')}
+                    title={segment.status === 'missing'
+                      ? t('@yovoice.live.regenerateMissing', { name: segment.speaker || '—' })
+                      : driving
+                        ? t('@yovoice.live.regenerateDriving')
+                        : t('@yovoice.live.regenerateHint')}
+                    disabled={segment.status === 'missing' || regeneratingIndex !== null}
+                    onClick={() => void handleRegenerateSegment(segment.index)}
+                  >
+                    <RefreshCw size={14} className={regeneratingIndex === segment.index ? 'spin' : undefined} />
+                  </button>
+                )}
               </HStack>
             </Fragment>
           ))}
@@ -831,6 +1260,29 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
 
     <audio ref={playbackRef} hidden onTimeUpdate={event => syncPlayhead(activeAudioIndexRef.current, event.currentTarget)} />
     <audio ref={previewRef} hidden onTimeUpdate={event => syncPlayhead(null, event.currentTarget)} />
+
+    {pauseConfirmIndex !== null ? (
+      <AppDialog
+        title={t('@yovoice.live.longPauseTitle')}
+        onClose={() => setPauseConfirmIndex(null)}
+        actions={<>
+          <Button label={t('@yovoice.action.cancel')} onClick={() => setPauseConfirmIndex(null)} />
+          <Button
+            variant="primary"
+            label={t('@yovoice.live.longPauseConfirm')}
+            data-testid="live-compress-pauses"
+            onClick={() => void handleCompressPauses(pauseConfirmIndex)}
+          />
+        </>}
+      >
+        <p>{t('@yovoice.live.longPauseBody', {
+          n: pauseConfirmIndex + 1,
+          list: (segments.find(item => item.index === pauseConfirmIndex)?.long_pauses ?? [])
+            .map(pause => `${(pause.duration_ms / 1000).toFixed(1)}s`)
+            .join(' / '),
+        })}</p>
+      </AppDialog>
+    ) : null}
 
     {newOpen ? <AppDialog title={t('@yovoice.live.newTitle')} busy={creating} error={createError} onClose={() => setNewOpen(false)} actions={<>
       <Button label={t('@yovoice.action.cancel')} isDisabled={creating} onClick={() => setNewOpen(false)} />
@@ -867,6 +1319,33 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
         </HStack>
       </HStack>
       <TextArea label={t('@yovoice.live.scriptLabel')} placeholder={t('@yovoice.live.scriptPlaceholder')} value={newText} onChange={setNewText} />
+      {bindableSpeakers.length > 0 ? (
+        <VStack gap={2} data-testid="live-voice-bindings">
+          <span className="eyebrow">{t('@yovoice.live.voiceBindings')}</span>
+          <small className="live-binding-tip">{t('@yovoice.live.voiceBindingsHint')}</small>
+          {bindableSpeakers.map(name => (
+            <HStack key={name} gap={2} vAlign="center" wrap="wrap">
+              <span className="live-binding-name">{name}</span>
+              <DropdownMenu
+                hasChevron
+                button={{
+                  size: 'sm',
+                  variant: 'secondary',
+                  label: displayVoiceName(voiceBindings[name.toLowerCase()])
+                    || t('@yovoice.live.voiceBindingAuto'),
+                }}
+                items={[
+                  { label: t('@yovoice.live.voiceBindingAuto'), onClick: () => setVoiceBinding(name, '') },
+                  ...voiceChoices.map(voice => ({
+                    label: displayVoiceName(voice),
+                    onClick: () => setVoiceBinding(name, voice),
+                  })),
+                ]}
+              />
+            </HStack>
+          ))}
+        </VStack>
+      ) : null}
     </AppDialog> : null}
   </VStack>;
 }

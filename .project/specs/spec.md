@@ -605,6 +605,141 @@ LCS 优于子串包含：可应对用户跳词、轻微顺序调整。
 ### 8.7 VAD 数据源
 VAD 不依赖 ASR，**它直接读 WS 收到的 PCM 帧**（每 20 ms 一个 frame），由 LiveSession 单独开一个线程计算能量 → dbfs → 推进 `EndDetector.silence_ms`。这样 VAD 即便 ASR 故障也能正常判断讲完。
 
+### 8.8 演播自动收段（`should_auto_complete`）
+演播（`/ws/live/{session_id}`）里，真人说完后由服务端自动结束本段，不依赖用户点“结束录音”。
+
+```python
+def should_auto_complete(ratio, asr_tokens, target_tokens, silence_ms, tail_ratio=1.0) -> bool:
+    if ratio < 0.85: return False
+    if tail_ratio < 0.80: return False      # 结尾还没说到 → 一定没说完
+    if asr_tokens >= target_tokens: return True
+    return ratio >= 0.90 and silence_ms >= 900
+```
+
+- **结尾保护（长段落关键）**：`tail_ratio` 是「目标文本最后 15%（至少 6、最多 30 个 token）」的覆盖率。
+  长段落说到一半换气、或 ASR 多吐几个词把 token 数凑够时，整体对齐率可能已很高，
+  但结尾覆盖率还很低——此时绝不能收段（否则用户还在说就跳到下一句）。
+- **快速路径**：全部 token 都说到、且结尾说到、对齐 ≥ 85%，立即收段。
+- **静音兜底**：ASR 常漏句尾语气词/英文词，token 数会永远差一两个；此时只要对齐 ≥ 90%、
+  结尾说到且已静音 900 ms 也收段。否则 93% 的片段会永久卡住，必须手动结束。
+- 静音起算点取 `max(最后一次人声帧, 最后一次 ASR 出字)`，麦克风底噪偏高时也能靠 ASR 出字判静音。
+- 触发条件在每个麦克风帧、以及 500 ms 无帧的超时分支都会检查，两条路径都能收段。
+- **结尾一直识别不出来**（ASR 吞了最后一句）时，对齐 ≥ 90% 且安静 ≥ 3 s 仍收段，避免卡死。
+
+### 8.8.1 现场演绎：强行通过并回写原稿
+对齐率不达标时，用户可能是有意改词/即兴发挥，不能逼他对着原稿念：
+
+- 前端录音状态下多一个按钮「按识别结果通过」（`data-testid=live-finish-record-adopt`），
+  在识别文本为空时禁用；点击发送 `{"type":"record_done","index":i,"adopt_asr":true}`。
+- 服务端收到 `adopt_asr` 后调用 `adopt_transcript(i)`：用 `record_state["transcript"]`
+  **覆盖该段原稿**、按新文本重算 `pause_before_ms`、写回 `meta.json`。
+  识别为空或与原文相同时不改动。
+- `segment_done` 现在总是带 `text`；前端只对真人段用它更新行文本（AI 段文本归编辑器管，
+  避免和未落库的改动打架）。
+- 普通的「结束录音」仍然只收段、不改原稿（用于“念错了，我稍后自己改”）。
+
+### 8.9 真人段重录（`?start_index=N`）
+真人与 AI 段一样支持“重录这一段”，演播结束/停止后也可用：
+
+- 行尾重录按钮在 `driving` 时走 `restart_from`；否则以 `wss://…/ws/live/{id}?start_index=N` 重新连一条 WS。
+- 服务端 accept 后总是把 `session["stop_requested"]` 复位，避免“停止”残留把新连接立刻打断。
+- **只要 query 里显式带 `start_index`（含 0）就判定为重录**，调用 `_discard_live_audio(session, start_index)`：
+  删除该段及之后的 WAV/overlay 与 `final.wav / final.m4a / chapters.*`，前面的成果保留；
+  `session["cursor"]` 与驱动起点都从 N 开始。旧合并产物不能留着，否则导出的还是老声音。
+- 旧驱动连接若还挂着（前台没刷新、WS 未关），新连接直接接管并关闭旧连接；
+  旧连接收尾时不得把 `stop_requested` 写回、也不得清掉新驱动的 `_driver_ws`。
+- 前端 `connect(startIndex)` 把 N 拼进 query（`null` 才是普通开始），并在点击手势里先
+  `prepareAudio()` / `requestMicPermission()`，保证连上后能直接进 `RECORDING`。
+- **不刷新也要听到新录音**：`segment_done` / `segment_prefetched` / `GET /api/live/{id}` 返回的
+  `audio_url` 一律带 `?v=<st_mtime_ns>`；音频响应补 `Cache-Control: no-cache, must-revalidate`。
+  这样同一段重录后 URL 必变，`<audio src>` 随之重新加载，不会播浏览器里的旧副本。
+  重演时前端同时清掉 `hasFinal` 与导出链接。
+
+### 8.10 播放与后台生成彻底分开（`ensure_live_generation`）
+演播时的播放路径只消费音频，生成全部交给每会话一条后台队列：
+
+- 后台队列 `_live_generation_worker` 从「第一个没做好的 AI 段」开始按段序合成，只要还有
+  未生成的段就继续，不看驱动演到哪、不等真人录音；失败记录到 `generation_failures`
+  并继续后面的段（该段 `status=error`，不再反复重试）。
+- 以 WAV 文件是否存在为唯一准绳；重录/改词删掉文件后队列会重新扫到并再做一次。
+  写盘走 `.seg_xxxx.partial.wav` + 原子改名，前台不会读到写了一半的文件。
+- 每段一个 `generation_events[idx]`：前台播放到该段时若文件还不存在，进入
+  `state=GENERATING` 并等待事件/文件出现；后台明确失败则把错误抛给前台。
+  **前台从不自己合成**，避免同段重复生成；缺音色的段由前台直接报错而不是干等。
+- 生成完成推 `{"type":"segment_prefetched","index":i,"audio_url":…}`，前端把该行静默点亮成“已生成”。
+- 队列在 WS 连接、`POST /api/live/{id}/prefetch` 时启动；`stop` 不会取消它（剩余段继续在
+  后台做完），只有删除会话才取消。
+- 分段锁 `prefetch_locks[idx]` 仍与「单段重新生成」共用，同一段不会并发合成。
+
+### 8.11 演播中改词与单段重新生成
+用户常在演播中发现 TTS 读错字，就地改词后只补这一条。这条链路不允许把文字写串段：
+
+- **编辑目标与文本成对保存**（前端 `editTargetRef` + `editTextRef`）：切换段、驱动自动推进、
+  失焦都会触发写回，段号必须跟着文本一起带过来；段号与文本不匹配时宁可不写。
+  失焦写回用的是「那一行自己的段号」，程序化切段导致的失焦不会把 A 段文字写进 B 段。
+  历史 bug：切段瞬间的失焦把上一段的文字写进了下一段，表现为**整句重复**。
+- **改词后旧音频作废**（`PATCH /api/live/{id}/segment/{i}`）：删除该段 WAV、状态回到 `pending`；
+  后台队列或用户点「重新生成」都会按新文本补上。
+- **演播中可以单段重新生成**：`POST /api/live/{id}/segment/{i}/generate` 不受演播状态限制。
+  这一段已经播过/正在播时，生成完以 `{"type":"restart_from","index":i,"discard":false}`
+  从该段重播——只重播、不删音频，避免刚生成好的文件又被清掉再合成一遍。
+- `restart_from` 新增 `discard`（默认 `true`）：`true` = 重录/重演，清掉该段及之后的音频与导出物；
+  `false` = 纯重播，保留音频与 `final.*`。`restart` 帧把 `discard` 透传给前端，
+  前端据此决定是否清空行内 `audio_url`。
+- **同一份段落列表**：`GET /api/live/{id}` 必须把磁盘 meta **原地合并**进
+  `session["segments"]`（保持列表对象不变）。直接换新列表会让 WS 驱动继续读旧文本，
+  而 PATCH / 后台生成改的是新列表，两边各写各的——表现为改了词仍按原文演、
+  `audio_filename` 写丢（文件已生成却显示「待播」）。
+- **写回保护（防串段）**：`PATCH /api/live/{id}/segment/{i}` 接受可选的 `from`（客户端以为的
+  当前文本），与库里不一致就返回 409 `TEXT_CHANGED`；另外长文本（>20 字）被改成与**相邻段
+  完全相同**时也返回 409 `DUPLICATE_OF_NEIGHBOR`。前端收到 409 会提示“这一段刚被改过”
+  并以服务端为准恢复该行。这两道闸门保证错位/过期的写回不会真正落库。
+- 编辑器状态用 `{index, text}` 一个原子对象（`editing`），段号与文本永不分离。
+
+### 8.12 句内长停顿：只提示，人工确认后再压缩
+
+Fish Drama 3 偶发在句内吐出很长的纯零静音（实测出现过 3 秒），听感像「话说一半断了」。
+
+- **只检测，不自动处理**：生成 / 单段重新生成写盘后，用
+  `detect_long_silences()`（`tts_service/audio_processing.py`）扫描该段 WAV，
+  把 >1.2 秒的**句内**静音写入 `segment["long_pauses"] = [{start_ms, duration_ms}]`。
+  段首 / 段尾静音不计——那是停顿计划的职责，不是「中断」。
+- **界面提示**：段行显示「⌛ N」按钮，tooltip 列出每处时长；点击弹确认框，
+  说明会把停顿压到约 0.5 秒且不重新合成。
+- **确认后压缩**：`POST /api/live/{id}/segment/{i}/compress-pauses` →
+  `compress_long_silences_file()`：删除多余静音，用极低电平底噪（RMS 4e-4）
+  填充并做 12ms 淡入/淡出，避免数字零造成的死寂与台阶声。压缩后重新检测，
+  清空 `long_pauses` 并返回带新 `?v=` 的 `audio_url`。
+- 压缩只改音频文件，不改文本、不触发重新合成；`pauses_compressed` 标记会写进 meta。
+
+### 8.13 新建演播时的角色音色绑定（调试用）
+
+剧本角色默认按「音色库名字 → 角色库 `settings.voiceId` → 缺失」解析；调试时往往想临时换音色
+（如 `Aaron → aaron.exa`、`宽粉 → Elyn/Crisp`），因此 `/api/live/start` 支持 `voice_bindings`：
+
+- 请求体：`voice_bindings: {"角色名": "音色名"}`（后端统一转小写比较）。
+- 优先级：**绑定音色 → 角色库绑定 → 名字直查**；绑定值在音色库解析不到时该段标 `missing`，
+  并进入 `missing_voices`（与原有缺失音色拦截一致）。
+- 绑定写进 session 与 `meta.json`；`GET /api/live/{id}` 重载时继续按绑定解析，
+  确保刷新/重启后不会退回角色库默认音色。
+- 前端新建对话框按脚本里出现的角色（半角/全角冒号、忽略注释与章节标题）列出下拉，
+  选项来自 `/api/voices`；真人角色不参与绑定。显示时去掉 `.normal` 后缀。
+- 该绑定只影响本会话的 TTS 角色解析，不改角色库/音色库本身。
+
+### 8.14 Drama 3 的「参考文本续读」：整段一次送入
+
+Fish Drama 3 会把 `ref_text` 当上下文继续往下读：待合成句子若是参考文本的前缀，
+生成结果会把参考文本剩下的部分也念出来。
+
+- 实测：宽粉音色的参考音频/文本正是第一句台词「欢迎…我是宽粉。今天…哪一步？」。
+  演播厅按句切分后，第一句「欢迎…宽粉。」的音频实际念完了整句，第二句再念一遍，
+  于是整段变成 `A + B + B`。
+- 修复：`FishDramaRemoteEngine.split_sentences_for_pauses = False`，每段台词**整段一次**
+  送入 Drama 3（模型内部自己按长度分块）；`generate_single_with_pauses` 对这类引擎
+  跳过按句切分，`，、：…` 的内部停顿仍由 `pause_align` 在生成后插入。
+- 已知边界：若台词只是参考文本的**真子集前缀**（参考文本比这一段更长），模型仍可能
+  「续读」参考文本剩余部分；参考音频应选不与剧本台词重合的中性句子。
+
 ---
 
 ## SPEC-009 多源合并

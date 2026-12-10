@@ -366,6 +366,93 @@ Bowen: 你先别笑，[pause=0.6] 我还没说完。
 - 松开即结束，暂未实现“静音 500ms 自动结束”；作为 P2 的可选交互。
 - 外放串音无法从软件层彻底解决：UI 已提示戴耳机，`echoCancellation` 保持开启。
 
+### 语速与停顿分层（已完成）
+
+- 语速：作品段落新增 `PodcastSegment.speed`（0.5–2.0），草稿 → 段落按
+  「演绎快照 → 说话人 settings → 草稿」取 `speed`，`project_to_draft` 回写到说话人
+  settings；`PodcastManager.regenerate_segment` → `generate_single_with_pauses(speed=…)`。
+  在线演播厅同样生效：`_live_speed()` 按角色名/绑定音色查角色 settings，创建会话与每次
+  `get_live_session` 装载都会刷新 `seg["speed"]`，预生成与单段重生成都传入该值。
+- 引擎：`BaseEngine.supports_speed=False`；`YovoiceRemoteEngine` 置 True，把 `speed`
+  放进 `/v1/generate` 的 payload（IndexTTS 原生 `--speed`）。其它引擎退化为
+  ffmpeg `atempo`（保持音高）逐段变速，避免影响已插入的停顿。
+- 切分（方案 B，已放弃意群切分）：`pause_plan.split_sentences` 只按**句末标点**切
+  （`。！？；…`），句内逗号 / 冒号 / 省略号不再单独送进引擎。每句话整句合成一次，
+  模型因此能看到完整句子的语法与重音；停顿由 `pause_align.insert_inner_pauses`
+  在合成后插入，位置按字符权重估算，再吸附到最近的**真实静音段**（相对峰值
+  −38dB、≥60ms），只延长已有静音并从目标停顿里扣除，绝不切在音节内部
+  （见“句内停顿不得切词”）。句末标点的停顿仍由
+  句与句之间的 `intra_pauses` 提供。`v0.9.1`、`nof1.ai`、`3.5` 这类数字/域名里的
+  点不会误切；超过 160 字的失控长句才回退到逗号/冒号处切一刀。
+  单句无句内标点（或 `style=fixed`）仍是一次调用，不裁剪引擎自带的留白。
+- 层级：`comma_ms < colon_ms < semicolon_ms < period_ms < question_ms < ellipsis_ms`；
+  冒号单独一层（引出解释/列举时比逗号更长），校验强制 `colon_ms > comma_ms`。
+- 角色试听改走 `generate_single_with_pauses`，使用角色 settings 的 `speed` 与
+  `config.performance.pauses`，不再是一段平铺直叙。
+- 修复：`YovoiceRemoteEngine._call_remote` 之前读取了参考音频转写稿却从未发送；
+  现在会随 `/v1/generate` 传 `referenceText`（为空则不发），与 IndexTTS 的调用
+  约定一致，有助于音色/韵律对齐。
+- 参考音频断句（次要因素，非“卡顿”根因）：IndexTTS 会复刻参考音频的停顿节奏。
+  默认 `Aaron.wav` 内部有 6 段 120–310ms 静音，会带来额外断点。上传前由
+  `_smooth_reference_pauses` 把内部 ≥120ms 的静音压到 40ms（保留首尾），不改动
+  语音内容与转写稿。**注意**：线上这一段用的是 `Elyn`，用户已确认“卡顿”与本条无关。
+- 实测（pro，整句 62 字，IndexTTS 2.5）：单次调用 5.96s，音频内部 ≥50ms 停顿 0 处，
+  证明停顿必须由后处理插入。逐分句方案是 22 次调用、约 108s；方案 B 把这段降到
+  5 次调用。
+- 单测：`tests/unit/test_pause_plan.py`（只切句末、数字/域名不误切、长句安全阀、
+  整句一次调用 + 句内只在真实静音处延长）与 `tests/unit/test_pause_align.py`
+  （标点层级、数字/URL 跳过、真实静音延长、连续语音不切词、词内噪声不算停顿）。
+
+#### 句内停顿不得切词（2026-10，修正“卡顿”）
+
+- 现象：用户指出句间停顿“处理很好”，但句内有卡顿——“过去”、“TradingAgents”结尾。
+- 根因：旧实现用 `_valleys` 找“相对局部峰值的低能量谷”（ratio 0.01–0.04），
+  这种相对判定会把**音节内部**的低声区当成停顿点：塞音闭塞、擦音（`ts`）、
+  音节间下沉都在 −15 ~ −25dB，相对峰值却很低。插进去的是纯零数组，等于把字切断。
+- 证据（whisper 词级时间戳 + 包络/F0 复测，22050Hz 线上音频）：
+  - “过去”前 11.284s 被插入 140ms 纯零，静音落在“因为”内 / “过去”之前；
+  - “TradingAgents”结尾 21.262s 被插入 200ms 纯零，正好切在词尾擦音 `ts` 中间；
+  - 原始合成音频里这两处根本没有 ≥60ms 静音：`raw_s2` 真实静音 0 处，
+    `raw_s3` 只有逗号后的 1 处 70ms。旧算法却在 −16.8dB（F0 236Hz，仍在发声）
+    的 1.322s 与 −15~−25dB 无 F0 的 5.797s 处下手。
+- 修复：`pause_align` 改为 `_quiet_runs`——以**相对整条 clip 峰值的绝对阈值
+  −38dB** 找静音段，要求 ≥60ms（3 个连续 5ms 帧），搜索窗口 ±0.35s，只在静音段
+  **中心**延长，延长量 = 目标 − 已有；找不到静音就**跳过**该标点，不再“退而求其次
+  插在最安静的帧”。
+- 效果：`audition_fixed.wav`（同一段，26.67s）内插由 9 处降到 2 处（184/175ms，
+  均在真实静音里），“过去”和“Agents”附近零插入；4 个句间停顿 529/677/536/485ms
+  保持不变。
+- 代价：逗号停顿从“几乎每处都有”变成“只在该处真有停顿时才有”。要两者兼得需
+  引入词级对齐（whisper word timestamps）后再插静音，暂未实施。
+- 回归保护：`test_short_closures_are_never_cut`（11 个 30ms 间隔 → 插入 0）、
+  `test_noise_inside_a_word_is_not_a_pause`（词内 200ms 低电平噪声 → 插入 0）、
+  `test_no_pause_is_cut_into_continuous_speech`（无真静音 → 时长不变）。
+
+#### 术语：ZSD（零值拼接断字）
+
+后续讨论统一用这个叫法，别再说“卡顿”“jitter”这类模糊词。
+
+- **中文**：零值拼接断字。
+- **英文缩写**：**ZSD** = *zero-fill splice dropout*。
+- **定义**：在后处理阶段把一段**纯零样本**当作停顿插进已合成的语音，且插入边界落在
+  发声段内部（浊音/擦音），导致音节被截断、或一个擦音被拆成两段。
+- **两个子类型**：
+  - **ZSD-V**（voiced）：边界落在浊音里 → 听成“字被吃掉半截”。
+    例：11.124s，“因为”的尾部被 167ms 零值切开。
+  - **ZSD-F**（fricative）：边界夹在两个擦音之间 → 听成同一个音重复了一次、
+    像口吃。例：21.260s，Agents 的 `/s/` 与 Star 的 `/s/` 被 214ms 零值隔开，
+    听感是“Agents-s … s-tar”。
+- **判定特征**（可自动检测）：≥40ms 连续 `sample == 0`，且紧邻 20ms 内满足
+  `RMS > 0.004`（有能量）或 `过零率 < 0.4`（浊音）；纯句间停顿不算。
+- **不是这些**（容易混）：
+  - *click / pop*（爆音）：边界有电平突变，本案例边界样本≈0，实测无爆音；
+  - *network dropout*（网络丢音）：随机发生、跨整段，不会每次都同一点；
+  - *jitter*：时间/时长抖动，只改停顿长短（本项目 `jitter=0.06`），不移动插入点；
+  - *model glitch / repetition*：模型自身重复，换 seed 会消失；ZSD 换 seed 仍在原标点。
+- 根因不是“算法随机”，而是 `_expected_times` 的**字符权重估位误差**（拉丁字母按
+  0.32/字母，`TradingAgents` 估 4.2 个音节单位、实际约 3 个），再被旧 `_valleys`
+  的“相对低能量谷”挑中擦音/闭塞。故 ZSD 是**确定性**的，所以每次卡在同一处。
+
 ### 与规格的差异 / 后续
 
 - 演播段间停顿仍由**服务端 sleep** 实现；P1 的 Web Audio 时钟只用于播放进度、暂停 offset

@@ -18,7 +18,8 @@ if str(ROOT) not in sys.path:
 
 from tts_service.live.end_detector import (
     EndDetector, normalize_text, compute_alignment_ratio,
-    is_filler_text, longest_common_subsequence_length,
+    is_filler_text, longest_common_subsequence_length, should_auto_complete,
+    tail_completion_ratio,
 )
 
 
@@ -275,6 +276,58 @@ class EndDetectorEdgeCaseTests(unittest.TestCase):
         # Normalized target is empty -> ratio 0
         result = det.update_asr("你好")
         self.assertIsNone(result)
+
+
+class AutoCompleteTests(unittest.TestCase):
+    """演播自动收段：说完 90% 后静音 0.9s 即可进入下一段。
+
+    回归用例来自真实故障：真人录完整段、识别率停在 93%，但 ASR 漏掉
+    句尾语气词，token 数永远差一两个，旧规则下永不收段。
+    """
+
+    def test_full_tokens_closes_immediately(self):
+        # 原快速路径：token 齐全且对齐 ≥85%，不需要等静音。
+        self.assertTrue(should_auto_complete(0.93, 10, 10, 0))
+        self.assertTrue(should_auto_complete(0.85, 10, 10, 0))
+
+    def test_93_percent_after_one_second_silence_closes(self):
+        # ASR 少最后一个词（9/10 tokens）却已对齐 93%：静音兜底收段。
+        self.assertTrue(should_auto_complete(0.93, 9, 10, 1000))
+        self.assertTrue(should_auto_complete(0.90, 9, 10, 900))
+
+    def test_93_percent_while_still_speaking_does_not_close(self):
+        self.assertFalse(should_auto_complete(0.93, 9, 10, 400))
+
+    def test_low_alignment_never_closes_even_after_long_silence(self):
+        self.assertFalse(should_auto_complete(0.60, 6, 10, 5000))
+        self.assertFalse(should_auto_complete(0.89, 9, 10, 5000))
+
+    def test_full_tokens_closes_at_fast_path_threshold(self):
+        # token 齐全且对齐达到 85%：立即收段，不必等静音。
+        self.assertFalse(should_auto_complete(0.84, 10, 10, 5000))
+        self.assertTrue(should_auto_complete(0.85, 10, 10, 0))
+
+    def test_long_take_needs_the_ending(self):
+        """长段落只说到一半、中途换气时，不许因为对齐率高就收段。"""
+        # 结尾还没说到（tail=0.3）：换气 1.5 秒也不收。
+        self.assertFalse(should_auto_complete(0.97, 60, 62, 1500, tail_ratio=0.3))
+        # 结尾说到了：正常收段。
+        self.assertTrue(should_auto_complete(0.97, 60, 62, 1000, tail_ratio=0.95))
+
+    def test_missing_tail_still_closes_after_long_silence(self):
+        """ASR 把结尾吞了：安静够久仍要收段，不能卡死在 9x%。"""
+        self.assertFalse(should_auto_complete(0.97, 60, 62, 1500, tail_ratio=0.3))
+        self.assertTrue(should_auto_complete(0.97, 60, 62, 3000, tail_ratio=0.3))
+
+    def test_tail_ratio_tracks_the_ending_only(self):
+        target = "第一句讲背景。第二句讲方法。第三句讲结论和下一步计划。"
+        # 只说了前半段：整体对齐不低，但结尾覆盖率很低。
+        partial = "第一句讲背景第二句讲方法"
+        self.assertLess(tail_completion_ratio(partial, target), 0.5)
+        # 说完整段：结尾覆盖率接近 1。
+        self.assertGreater(tail_completion_ratio(target, target), 0.99)
+        # 空文本不会崩，也不会误判完成。
+        self.assertEqual(tail_completion_ratio("", target), 0.0)
 
 
 if __name__ == "__main__":

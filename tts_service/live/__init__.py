@@ -6,7 +6,8 @@ from tts_service.live.session import (
 )
 from tts_service.live.end_detector import (
     EndDetector, normalize_text, compute_alignment_ratio,
-    longest_common_subsequence_length,
+    longest_common_subsequence_length, should_auto_complete,
+    tail_completion_ratio,
 )
 from tts_service.live.asr_engine import EmbeddedASR, ASRConfig, ASRResult
 from tts_service.live.streaming_engine import StreamingTTSProxy
@@ -23,7 +24,8 @@ __all__ = [
     "LiveState", "LiveSession", "LiveSessionRegistry",
     "IllegalStateTransition", "Trigger", "get_legal_transitions",
     "EndDetector", "normalize_text", "compute_alignment_ratio",
-    "longest_common_subsequence_length",
+    "longest_common_subsequence_length", "should_auto_complete",
+    "tail_completion_ratio",
     "EmbeddedASR", "ASRConfig", "ASRResult",
     "StreamingTTSProxy",
     "write_wav", "WavStreamWriter",

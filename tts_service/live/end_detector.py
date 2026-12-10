@@ -120,6 +120,78 @@ def compute_alignment_ratio(asr_text: str, target_text: str) -> float:
     return lcs_len / len(target_tokens)
 
 
+# 自动收段：说完 90% 且静下来接近 1 秒即可收，而不是等 token 数补齐。
+AUTO_COMPLETE_MIN_RATIO = 0.90
+AUTO_COMPLETE_SILENCE_MS = 900
+
+# 结尾覆盖率：长段落在中途停顿、或 ASR 多吐了几个词时，整体对齐率可能已经很高，
+# 但用户其实还没说完。必须确认“结尾那段话”已经说到了，才能收段。
+TAIL_MIN_RATIO = 0.80      # 结尾覆盖率门槛
+TAIL_RATIO_SPAN = 0.15     # 结尾取目标文本的 15%
+TAIL_RATIO_MIN_TOKENS = 6  # 至少取 6 个 token
+TAIL_RATIO_MAX_TOKENS = 30 # 最多取 30 个 token
+# 结尾一直没被识别出来、但已经安静很久：认定说完了（防止 ASR 漏结尾导致卡死）。
+AUTO_COMPLETE_FORCED_SILENCE_MS = 3000
+
+
+def tail_completion_ratio(asr_text: str, target_text: str) -> float:
+    """目标文本**结尾**那一段被说到的比例（0~1）。
+
+    取目标末尾 ``max(6, 15%)`` 个 token（上限 30），与整段转写求 LCS。
+    用户还在说中间部分时，结尾 token 尚未出现，这个值会明显偏低，
+    因此可以用它挡住“对齐率够了但其实没说完”的误收段。
+    """
+    asr_tokens = tokenize_text(asr_text)
+    target_tokens = tokenize_text(target_text)
+    if not target_tokens:
+        return 0.0
+    span = min(
+        len(target_tokens),
+        TAIL_RATIO_MAX_TOKENS,
+        max(TAIL_RATIO_MIN_TOKENS, int(len(target_tokens) * TAIL_RATIO_SPAN)),
+    )
+    tail = target_tokens[-span:]
+    matched = longest_common_subsequence_length(asr_tokens, tail)
+    return matched / len(tail)
+
+
+def should_auto_complete(
+    ratio: float,
+    asr_tokens: int,
+    target_tokens: int,
+    silence_ms: int,
+    tail_ratio: float = 1.0,
+) -> bool:
+    """Whether a live take can be closed automatically.
+
+    ``ratio`` is the LCS alignment against the target text.  The fast path
+    keeps the original rule (all tokens spoken, ratio >= 0.85).  The second
+    path exists because ASR routinely drops one final particle or an English
+    word: the token count then stays one or two short *forever*, and a take
+    that reached 93% would hang instead of advancing.  Speaking almost
+    everything and falling silent is a strong enough signal to close.
+
+    ``tail_ratio`` (see :func:`tail_completion_ratio`) guards long takes: a
+    pause in the middle of a paragraph, or an ASR result that pads the token
+    count, must not close the take before the speaker reaches the last words.
+    """
+    if ratio < 0.85:
+        return False
+    if tail_ratio < TAIL_MIN_RATIO:
+        # 结尾没说到：可能还在说，也可能 ASR 把结尾吞了。
+        # 只有“已经安静很久”才认作说完，避免卡死在 9x%。
+        return (
+            ratio >= AUTO_COMPLETE_MIN_RATIO
+            and silence_ms >= AUTO_COMPLETE_FORCED_SILENCE_MS
+        )
+    if asr_tokens >= target_tokens:
+        return True
+    return (
+        ratio >= AUTO_COMPLETE_MIN_RATIO
+        and silence_ms >= AUTO_COMPLETE_SILENCE_MS
+    )
+
+
 class EndDetector:
     """Detects when a live speaker has finished speaking.
 

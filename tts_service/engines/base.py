@@ -27,12 +27,33 @@ _TAGGED_LINE_RE = re.compile(r"^([^:\n]{1,80}):\s*(.+)$")
 # 因此只接受已经在半角 tag 里出现过的名字，或很短的、不含标点的名字。
 _TAGGED_LINE_FULL_RE = re.compile(r"^([^：\n]{1,20})：\s*(.+)$")
 _FULL_WIDTH_NAME_MAX = 6
+# 半角 tag 的名字上限：真实说话人多是 2–12 字符（`Aaron`、`宽粉`、`Narrator`）。
+_HALF_WIDTH_NAME_MAX = 16
 _FULL_WIDTH_NAME_FORBIDDEN = set("0123456789。，！？；、…—～·“”‘’《》【】()（）")
+# 半角 tag 的额外限制：正文里的英文冒号（URL、`arXiv:2610.12537`、`Note:`）
+# 也会命中最宽的正则。真实说话人只由字母、数字、空格和少量连接符组成，
+# 且不会以 Markdown 列表符号、引号或反引号开头。
+_TAGGED_NAME_FORBIDDEN_CHARS = set("*#>`'\"|[]{}<>=+%/\\@&$^~|")
+_TAGGED_NAME_FORBIDDEN_PREFIX = set("*#>`'\"-•·|")
+_MARKDOWN_LIST_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s+")
+# 剧本开头多少行 tag 视为「cast 登场」，这些名字即使只出现一次也算真实角色。
+_CAST_LINES = 6
+# 角色名里不会出现的句读与虚词：一旦命中就是正文片段（`先往上看`、`另外它有一个比较坑的点`）。
+_FRAGMENT_CHARS = set("，,。；;！!？?、…—～“”‘’《》【】()（）")
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _UNCLOSED_COMMENT_RE = re.compile(r"<!--.*$", re.DOTALL)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _CHAPTER_MAX_LEVEL = 2
+# 剧本顶部的 YAML frontmatter（`---` 包裹的元数据块）。里面的 `title: ...`、
+# `description: ...` 半角冒号长得像 speaker tag，不先剥掉会让整份稿子解析失败。
+_FRONTMATTER_RE = re.compile(r"\A\s*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def strip_frontmatter(text: str) -> str:
+    """去掉开头的 YAML frontmatter，保留其余内容。"""
+    return _FRONTMATTER_RE.sub("", text, count=1)
+
 
 
 def _strip_markdown_comments(text: str) -> str:
@@ -42,9 +63,9 @@ def _strip_markdown_comments(text: str) -> str:
 
 
 def strip_script_markdown(text: str) -> str:
-    """去掉注释与标题行，得到可朗读的纯文本（用于无 speaker 的纯旁白稿）。"""
+    """去掉 frontmatter、注释与标题行，得到可朗读的纯文本（用于无 speaker 的纯旁白稿）。"""
     kept = []
-    for raw in _strip_markdown_comments(text).splitlines():
+    for raw in _strip_markdown_comments(strip_frontmatter(text)).splitlines():
         line = raw.strip()
         if not line or _HEADING_RE.match(line):
             continue
@@ -53,11 +74,49 @@ def strip_script_markdown(text: str) -> str:
 
 
 def _is_full_width_speaker(name: str, known: set[str]) -> bool:
+    """全角 `Name：台词` 是否真的是说话人。
+
+    中文正文里的「他说：……」与 tag 同形，因此只接受：已出现过的名字、
+    或短小且不含标点的名字。`先往上看：…` 这种动宾短语以动词开头，
+    用「后面紧跟一行同角色台词」的上下文才判定不准，因此额外要求名字
+    不是以常见副词/动词开头的长句片段。
+    """
     if not name or any(char in _FULL_WIDTH_NAME_FORBIDDEN for char in name):
         return False
     if name.lower() in known:
         return True
+    if _is_sentence_fragment(name):
+        return False
     return len(name) <= _FULL_WIDTH_NAME_MAX and " " not in name
+
+
+def _is_sentence_fragment(name: str) -> bool:
+    """名字里含句读或虚词，基本可断定是正文片段而非角色名。"""
+    return any(char in name for char in _FRAGMENT_CHARS)
+
+
+def _is_half_width_speaker(name: str, known: set[str]) -> bool:
+    """半角 `Name: text` 是否真的是说话人，而不是正文里的一处冒号。
+
+    半角 tag 的正则范围很宽（允许 80 个字符），因此 URL、`arXiv:2610.12537`、
+    Markdown 列表行都会命中。已出现过的说话人一律信任；否则要求名字短、
+    无空格、不含标点与列表符号。
+    """
+    if not name:
+        return False
+    if name.lower() in known:
+        return True
+    if any(char in _TAGGED_NAME_FORBIDDEN_CHARS for char in name):
+        return False
+    if name[0] in _TAGGED_NAME_FORBIDDEN_PREFIX:
+        return False
+    if len(name) > _HALF_WIDTH_NAME_MAX or " " in name:
+        return False
+    if _is_sentence_fragment(name):
+        return False
+    if name.endswith((".", "。", "?", "？", "!", "！", ":", "：")):
+        return False
+    return True
 
 
 def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
@@ -73,14 +132,55 @@ def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
 
     chapters 项：{"title": str, "level": int, "before_index": int}
     """
-    cleaned = _strip_markdown_comments(text)
+    cleaned = _strip_markdown_comments(strip_frontmatter(text))
     lines = cleaned.splitlines()
 
-    known_speakers: set[str] = set()
+    # 预扫描只收集「像说话人」的 tag：正文里 `先往上看:`、`arXiv:...` 这类冒号
+    # 一旦被收进 known_speakers，就会让后续判断无条件信任它们。
+    #
+    # 再说一次出现次数：真正的角色会反复发言，正文里长成 tag 的句子通常只出现
+    # 一次。因此只出现一次、且不是剧本第一个 tag 的候选名按正文处理；这样
+    # `先往上看：…` 不会被拆成一个只讲一句的假角色。
+    candidate_counts: dict[str, int] = {}
     for raw in lines:
-        match = _TAGGED_LINE_RE.match(raw.strip())
+        stripped = raw.strip()
+        if _MARKDOWN_LIST_RE.match(stripped) or _HEADING_RE.match(stripped):
+            continue
+        match = _TAGGED_LINE_RE.match(stripped)
+        name = None
         if match:
-            known_speakers.add(match.group(1).strip().lower())
+            name = match.group(1).strip()
+            if not _is_half_width_speaker(name, set()):
+                name = None
+        else:
+            full = _TAGGED_LINE_FULL_RE.match(stripped)
+            if full and _is_full_width_speaker(full.group(1).strip(), set()):
+                name = full.group(1).strip()
+        if name:
+            key = name.lower()
+            candidate_counts[key] = candidate_counts.get(key, 0) + 1
+    known_speakers: set[str] = {
+        name for name, count in candidate_counts.items() if count >= 2
+    }
+    # 开头几行确立「cast」：剧本通常以角色轮番开场，开头的 tag 即使只出现
+    # 一次也认作真实角色。这样单幕剧本、只发言一次的角色不会被误吞，
+    # 而正文中间长成 tag 的句子（`先往上看：…`）又不会被拆成假角色。
+    cast_lines = 0
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or _MARKDOWN_LIST_RE.match(stripped) or _HEADING_RE.match(stripped):
+            continue
+        half = _TAGGED_LINE_RE.match(stripped)
+        if half and _is_half_width_speaker(half.group(1).strip(), set()):
+            known_speakers.add(half.group(1).strip().lower())
+        else:
+            full = _TAGGED_LINE_FULL_RE.match(stripped)
+            if not (full and _is_full_width_speaker(full.group(1).strip(), set())):
+                continue
+            known_speakers.add(full.group(1).strip().lower())
+        cast_lines += 1
+        if cast_lines >= _CAST_LINES:
+            break
 
     segments: list[dict] = []
     chapters: list[dict] = []
@@ -119,14 +219,23 @@ def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
         match = _TAGGED_LINE_RE.match(line)
         speaker = None
         speech = ""
-        if match:
+        if match and _is_half_width_speaker(match.group(1).strip(), known_speakers):
             speaker = match.group(1).strip()
             speech = match.group(2).strip()
         else:
             full = _TAGGED_LINE_FULL_RE.match(line)
-            if full and _is_full_width_speaker(full.group(1).strip(), known_speakers):
+            # 全角冒号在中文正文里极常见（「先往上看：为了……」），单看形状分不出
+            # 是不是 tag，因此只承认预扫描里出现过的名字。
+            if (
+                full
+                and full.group(1).strip().lower() in known_speakers
+                and _is_full_width_speaker(full.group(1).strip(), known_speakers)
+            ):
                 speaker = full.group(1).strip()
                 speech = full.group(2).strip()
+        if speaker is None and _MARKDOWN_LIST_RE.match(line):
+            # 列表行永远是正文（参考资料、要点清单），不是说话人。
+            speaker = None
 
         if speaker is not None:
             flush()

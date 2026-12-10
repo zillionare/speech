@@ -29,6 +29,10 @@ def main() -> None:
     parser.add_argument("--asr-base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--yovoice-base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--yovoice-model-id", default="index-2.5-q8")
+    parser.add_argument("--fish-base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--fish-model-id", default="fish-audio-drama-3-4bit")
+    parser.add_argument("--qwen-base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--omnivoice-base-url", default="http://127.0.0.1:8002")
     args = parser.parse_args()
 
     config_path = Path(args.config).resolve()
@@ -40,6 +44,9 @@ def main() -> None:
     model["yovoice_base_url"] = args.yovoice_base_url
     model["yovoice_model_id"] = args.yovoice_model_id
     data["active_tts_provider"] = "yovoice"
+    # Fish Drama 3 跑在本机 omlx（OpenAI 兼容）上，走回环地址。
+    model["fish_base_url"] = args.fish_base_url
+    model["fish_model_id"] = args.fish_model_id
 
     data.setdefault("voices", {})["base_dir"] = str(base / "voices")
     data.setdefault("outputs", {})["base_dir"] = str(base / "outputs")
@@ -55,6 +62,26 @@ def main() -> None:
         asr["remote_model"] = asr.get("model", "Qwen3-ASR-0.6B-MLX-8bit")
     if not asr.get("remote_api_key"):
         asr["remote_api_key"] = "1234"
+    # omlx 的 key 与 ASR 相同（同一台服务）；不写进 config.yaml，交给 secrets。
+    if not model.get("fish_api_key"):
+        model["fish_api_key"] = ""
+
+    # provider 列表里的远程地址也要落到部署机本机回环：这些服务都跑在 pro 上，
+    # 沿用开发机的局域网 IP 会在换网段后全部失效。
+    loopback = {
+        "qwen": args.qwen_base_url,
+        "omnivoice": args.omnivoice_base_url,
+        "yovoice": args.yovoice_base_url,
+        "fish": args.fish_base_url,
+    }
+    for profile in data.get("tts_providers") or []:
+        provider = str(profile.get("provider") or "")
+        if provider in loopback:
+            profile["base_url"] = loopback[provider]
+        if provider == "yovoice":
+            profile["model_id"] = args.yovoice_model_id
+        if provider == "fish":
+            profile["model_id"] = args.fish_model_id
 
     config_path.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False),

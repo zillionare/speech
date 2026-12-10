@@ -8,17 +8,17 @@
 #   scripts/deploy_app.sh --no-restart # 只同步与生成配置，不重启服务
 #
 # 环境变量:
-#   PRO_HOST  部署机地址，默认 quantide@192.168.0.102
+#   PRO_HOST  部署机地址，默认 quantide@192.168.2.102
 #   PRO_DIR   部署路径，默认 ~/apps/speech-studio
 #   PRO_PASS  部署机密码；设置后走 sshpass，不设置则走 ssh 密钥/交互式登录
-#   PRO_CERT_HOST  自签证书的 IP SAN，默认 192.168.0.102
+#   PRO_CERT_HOST  自签证书的 IP SAN，默认 192.168.2.102
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PRO_HOST="${PRO_HOST:-quantide@192.168.0.102}"
+PRO_HOST="${PRO_HOST:-quantide@192.168.2.102}"
 PRO_DIR="${PRO_DIR:-~/apps/speech-studio}"
-PRO_CERT_HOST="${PRO_CERT_HOST:-192.168.0.102}"
+PRO_CERT_HOST="${PRO_CERT_HOST:-192.168.2.102}"
 
 SKIP_WEB=0
 NO_RESTART=0
@@ -72,7 +72,7 @@ ssh_run "$PRO_HOST" "
             -addext 'subjectAltName=IP:$PRO_CERT_HOST,IP:127.0.0.1,DNS:localhost' >/dev/null 2>&1
         echo '  已生成自签证书'
     fi
-    printf 'yovoice_api_token: %s\n' \"\$(cat ~/.yovoice-token)\" > .speech-secrets.yaml
+    printf 'yovoice_api_token: %s\nfish_api_key: "%s"\n' \"\$(cat ~/.yovoice-token)\" '1234' > .speech-secrets.yaml
     chmod 600 .speech-secrets.yaml
     .venv/bin/python scripts/pro_config.py --config config.yaml --base-dir \"\$PWD\"
 "

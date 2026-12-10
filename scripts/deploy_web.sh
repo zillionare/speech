@@ -7,14 +7,14 @@
 #   scripts/deploy_web.sh --build-only    # 只构建，不同步
 #
 # 环境变量:
-#   PRO_HOST  部署机地址，默认 quantide@192.168.0.102
+#   PRO_HOST  部署机地址，默认 quantide@192.168.2.102
 #   PRO_DIR   部署路径，默认 ~/apps/speech-studio
 #   PRO_PASS  部署机密码；设置后走 sshpass，不设置则走 ssh 密钥/交互式登录
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PRO_HOST="${PRO_HOST:-quantide@192.168.0.102}"
+PRO_HOST="${PRO_HOST:-quantide@192.168.2.102}"
 PRO_DIR="${PRO_DIR:-~/apps/speech-studio}"
 
 BUILD_ONLY=0

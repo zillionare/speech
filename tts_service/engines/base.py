@@ -120,7 +120,10 @@ def _is_half_width_speaker(name: str, known: set[str]) -> bool:
     return True
 
 
-def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
+def parse_script(
+    text: str,
+    excluded: Optional[set[str]] = None,
+) -> tuple[list[dict], list[dict], bool]:
     """解析 Markdown 剧本，返回 (段列表, 章节列表, 是否识别出 speaker)。
 
     规则：
@@ -131,8 +134,12 @@ def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
       同一段内的续行。空行结束当前段；空行之后没有 tag 的段落继承上一个
       说话人。第一行正文就没有 tag 时视为纯旁白，返回 ([], [], False)。
 
+    ``excluded``：用户确认「这不是说话人」的名字（小写）。命中时该行按正文
+    处理，与它同名但不是 tag 的行照常继承上一个说话人。
+
     chapters 项：{"title": str, "level": int, "before_index": int}
     """
+    excluded_lower = {name.strip().lower() for name in (excluded or set()) if name and name.strip()}
     cleaned = _strip_markdown_comments(strip_frontmatter(text))
     lines = cleaned.splitlines()
 
@@ -220,7 +227,10 @@ def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
         match = _TAGGED_LINE_RE.match(line)
         speaker = None
         speech = ""
-        if match and _is_half_width_speaker(match.group(1).strip(), known_speakers):
+        if match and match.group(1).strip().lower() in excluded_lower:
+            # 用户已确认这不是角色：按正文处理。
+            speaker = None
+        elif match and _is_half_width_speaker(match.group(1).strip(), known_speakers):
             speaker = match.group(1).strip()
             speech = match.group(2).strip()
         else:
@@ -230,6 +240,7 @@ def parse_script(text: str) -> tuple[list[dict], list[dict], bool]:
             if (
                 full
                 and full.group(1).strip().lower() in known_speakers
+                and full.group(1).strip().lower() not in excluded_lower
                 and _is_full_width_speaker(full.group(1).strip(), known_speakers)
             ):
                 speaker = full.group(1).strip()

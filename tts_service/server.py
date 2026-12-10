@@ -1326,6 +1326,72 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         """演播厅也沿用角色的语速设置，否则 0.75 的角色会被按 1.0 朗读。"""
         return _normalize_speed(_live_character_settings(speaker).get("speed"))
 
+    @app.post("/api/live/analyze")
+    async def analyze_live_script(request: Request) -> dict:
+        """解析剧本，报告识别到的说话人，供新建对话框确认后再创建。
+
+        前端不再自己猜测说话人：它只把用户粘贴的文本送来，由这里用与创建
+        会话完全相同的 `parse_script` 给出结果。这样「哪些名字是角色」
+        只有一处定义，正文里的冒号不会被前端和后端判成两个答案。
+
+        响应：
+        - `speakers`：按首次出现顺序，含段数、是否已有音色、是否真人角色
+        - `unknown`：没有匹配音色、也不是真人角色的角色名
+        - `is_tagged`：剧本是否带说话人；false 表示会被当成纯旁白
+        """
+        body = await request.json()
+        text = (body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+
+        from .engines.base import parse_script
+
+        # 用户在新建对话框里划掉的「不是角色」的名字：解析时按正文处理。
+        excluded = {
+            str(item).strip()
+            for item in (body.get("excluded_speakers") or [])
+            if str(item).strip()
+        }
+        parsed, chapters, is_tagged = parse_script(text, excluded=excluded)
+        live_speakers = [str(item).strip() for item in (body.get("live_speakers") or []) if str(item).strip()]
+        live_lower = {name.lower() for name in live_speakers}
+
+        sample_manager.refresh()
+        order: list[str] = []
+        counts: dict[str, int] = {}
+        for seg in parsed:
+            speaker = (seg.get("speaker") or "").strip()
+            if not speaker:
+                continue
+            key = speaker.lower()
+            if key not in counts:
+                order.append(speaker)
+            counts[key] = counts.get(key, 0) + 1
+
+        speakers = []
+        unknown = []
+        for name in order:
+            is_live = name.lower() in live_lower
+            voice = None if is_live else _live_sample(name)
+            resolved = voice.speaker if voice is not None else ""
+            speakers.append({
+                "name": name,
+                "segments": counts[name.lower()],
+                "is_live": is_live,
+                "resolved_voice": resolved,
+                "has_voice": bool(resolved),
+            })
+            if not is_live and not resolved:
+                unknown.append(name)
+
+        return {
+            "is_tagged": is_tagged,
+            "speakers": speakers,
+            "unknown": unknown,
+            "chapters": len(chapters),
+            "segment_count": len(parsed),
+        }
+
     @app.post("/api/live/start")
     async def start_live_studio(request: Request) -> dict:
         """Start a live studio session from a tagged dialogue script.
@@ -1347,7 +1413,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="text is required")
 
         from .engines.base import parse_script, strip_script_markdown
-        tagged, chapters, is_tagged = parse_script(text)
+        excluded = {
+            str(item).strip()
+            for item in (body.get("excluded_speakers") or [])
+            if str(item).strip()
+        }
+        tagged, chapters, is_tagged = parse_script(text, excluded=excluded)
         if not is_tagged:
             # Plain narration（可能仍是 Markdown）：去掉注释/标题后作为一段。
             narration = strip_script_markdown(text)

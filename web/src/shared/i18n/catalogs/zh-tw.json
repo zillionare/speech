@@ -3932,6 +3932,27 @@
   "@yovoice.live.voiceBindings": {
     "defaultMessage": "角色音色綁定"
   },
+  "@yovoice.live.detectedSpeakers": {
+    "defaultMessage": "辨識到的角色"
+  },
+  "@yovoice.live.detectedSpeakersHint": {
+    "defaultMessage": "如果正文裡的冒號被誤認成角色，點 × 劃掉，那幾行會併入上一段。"
+  },
+  "@yovoice.live.speakerSegments": {
+    "defaultMessage": "{count} 段"
+  },
+  "@yovoice.live.notASpeaker": {
+    "defaultMessage": "「{name}」不是角色"
+  },
+  "@yovoice.live.excludedSpeaker": {
+    "defaultMessage": "已劃掉"
+  },
+  "@yovoice.live.undoExclude": {
+    "defaultMessage": "恢復「{name}」為角色"
+  },
+  "@yovoice.live.unmatchedSpeakers": {
+    "defaultMessage": "{names} 沒有對應音色，將使用預設聲音朗讀。"
+  },
   "@yovoice.live.voiceBindingsHint": {
     "defaultMessage": "可選：把劇本角色綁定到指定音色；留空則沿用角色庫 / 音色庫的預設解析。"
   },

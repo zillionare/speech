@@ -8,14 +8,14 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useTranslator } from '@astryxdesign/core/i18n';
-import { Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Volume2 } from 'lucide-react';
+import { Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Undo2, Volume2, X } from 'lucide-react';
 import { AppDialog } from '../../shared/ui/app-dialog';
 import { Selector } from '../../shared/selector';
 import {
-  compressLivePauses, deleteLiveSession, exportLiveSession, generateLiveSegment, getLiveSession,
+  analyzeLiveScript, compressLivePauses, deleteLiveSession, exportLiveSession, generateLiveSegment, getLiveSession,
   listAvailableVoices, listLiveSessions,
   prefetchLiveTts, startLiveSession, updateLiveSegment,
-  type LiveAsrStatus, type LiveChapter, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
+  type LiveAsrStatus, type LiveChapter, type LiveScriptAnalysis, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
 } from './live-api';
 import { LiveDriver, type LiveDriverCallbacks } from './live-driver';
 import { registerLiveSessionActions, setLiveSessions } from './live-sessions-store';
@@ -50,45 +50,6 @@ function download(url: string, filename: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-}
-
-// 从脚本里抽出出现过的说话人（忽略大小写去重），供新建时选择“真人演播角色”和音色绑定。
-// 规则与后端 parse_script 对齐：正文里的「就进入第二步：……」不是角色。
-// - 半角 `Name: text` 可以是任意名字（后端同样宽松）；
-// - 全角 `Name：text` 只认已知角色名，或长度 ≤6、不含空格与标点/数字的短名字。
-const FULL_WIDTH_NAME_MAX = 6;
-const FULL_WIDTH_NAME_FORBIDDEN = /[0-9。，！？；、…—～·“”‘’《》【】()（）]/;
-
-function extractSpeakers(text: string): string[] {
-  const lines = text
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(line => line && !line.startsWith('#') && !line.startsWith('<!--'));
-
-  const known = new Set<string>();
-  for (const line of lines) {
-    const match = line.match(/^([^:\n]{1,80}):\s*(.+)$/);
-    if (match) known.add(match[1].trim().toLowerCase());
-  }
-
-  const seen = new Map<string, string>();
-  const add = (name: string): void => {
-    const key = name.toLowerCase();
-    if (key && !seen.has(key)) seen.set(key, name);
-  };
-  for (const line of lines) {
-    const half = line.match(/^([^:\n]{1,80}):\s*(.+)$/);
-    if (half) { add(half[1].trim()); continue; }
-    const full = line.match(/^([^：\n]{1,20})：\s*(.+)$/);
-    if (!full) continue;
-    const name = full[1].trim();
-    if (!name) continue;
-    const lower = name.toLowerCase();
-    const valid = known.has(lower)
-      || (name.length <= FULL_WIDTH_NAME_MAX && !/\s/.test(name) && !FULL_WIDTH_NAME_FORBIDDEN.test(name));
-    if (valid) add(name);
-  }
-  return [...seen.values()];
 }
 
 // 音色库里普通音色叫 “Elyn.normal”，绑定时显示成 “Elyn” 更容易认。
@@ -147,6 +108,9 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [newLiveSpeaker, setNewLiveSpeaker] = useState('');
   // 新建时的角色 → 音色绑定（键统一小写）。空表示沿用角色库/音色库的默认解析。
   const [voiceBindings, setVoiceBindings] = useState<Record<string, string>>({});
+  // 后端解析出的剧本角色；用户划掉的误识别名字单独记一份。
+  const [scriptAnalysis, setScriptAnalysis] = useState<LiveScriptAnalysis | null>(null);
+  const [excludedSpeakers, setExcludedSpeakers] = useState<string[]>([]);
   const [voiceChoices, setVoiceChoices] = useState<string[]>([]);
   const [missingVoices, setMissingVoices] = useState<string[]>([]);
   const [chapters, setChapters] = useState<LiveChapter[]>([]);
@@ -564,7 +528,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     setCreating(true);
     setCreateError('');
     try {
-      const data = await startLiveSession(text, newTitle.trim(), newLiveSpeaker ? [newLiveSpeaker] : [], voiceBindings);
+      const data = await startLiveSession(text, newTitle.trim(), newLiveSpeaker ? [newLiveSpeaker] : [], voiceBindings, excludedSpeakers);
       closeDriver();
       stopPreview();
       const first = data.segments[0];
@@ -588,6 +552,8 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       setNewText('');
       setNewTitle('');
       setNewLiveSpeaker('');
+      setScriptAnalysis(null);
+      setExcludedSpeakers([]);
       setHint(t('@yovoice.live.created', { count: data.segments.length }));
       setHintIsError(false);
       void refreshSessions();
@@ -994,7 +960,22 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const asrState = asrStatus.status ?? 'idle';
   const showAsr = !(asrState === 'disabled' || asrState === 'ready' || asrState === 'idle' || (asrStatus.enabled === false && asrState === 'idle'));
   const asrProgress = Math.max(0, Math.min(100, Number(asrStatus.progress ?? 0) * 100));
-  const speakerOptions = useMemo(() => extractSpeakers(newText), [newText]);
+  const speakerOptions = useMemo(
+    () => (scriptAnalysis?.speakers ?? []).filter(item => !excludedSpeakers.includes(item.name)).map(item => item.name),
+    [scriptAnalysis, excludedSpeakers],
+  );
+  // 被划掉的候选：只在确实识别到、且用户还能撤销时才显示。
+  const excludedCandidates = useMemo(
+    () => excludedSpeakers.filter(name => (scriptAnalysis?.speakers ?? []).some(item => item.name === name)),
+    [excludedSpeakers, scriptAnalysis],
+  );
+  // 没有匹配音色、也不是真人角色的角色：创建后用默认声音朗读。
+  const unmatchedSpeakers = useMemo(
+    () => (scriptAnalysis?.speakers ?? [])
+      .filter(item => !item.has_voice && !item.is_live && !excludedSpeakers.includes(item.name))
+      .map(item => item.name),
+    [scriptAnalysis, excludedSpeakers],
+  );
   // 新建对话框里可供绑定的 TTS 角色（真人角色由录音提供，不绑定音色）。
   const bindableSpeakers = useMemo(
     () => speakerOptions.filter(name => name.toLowerCase() !== newLiveSpeaker.toLowerCase()),
@@ -1003,6 +984,20 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   useEffect(() => {
     void listAvailableVoices().then(setVoiceChoices).catch(() => undefined);
   }, []);
+  // 剧本变化时向后端拿角色列表（防抖 400ms）。角色只由后端定义一次，
+  // 前端不再自己用正则猜，避免两边判定不一致。
+  useEffect(() => {
+    if (!newOpen) return;
+    const text = newText.trim();
+    if (!text) { setScriptAnalysis(null); return; }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void analyzeLiveScript(text, newLiveSpeaker ? [newLiveSpeaker] : [], excludedSpeakers)
+        .then(result => { if (alive) setScriptAnalysis(result); })
+        .catch(() => { if (alive) setScriptAnalysis(null); });
+    }, 400);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [newOpen, newText, newLiveSpeaker, excludedSpeakers]);
   const chapterGroups = useMemo(() => {
     const groups = new Map<number, LiveChapter[]>();
     for (const chapter of chapters) {
@@ -1319,6 +1314,45 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
         </HStack>
       </HStack>
       <TextArea label={t('@yovoice.live.scriptLabel')} placeholder={t('@yovoice.live.scriptPlaceholder')} value={newText} onChange={setNewText} />
+      {/* 识别到的角色：可划掉误识别（正文里的冒号、论文标题等），也可撤销。 */}
+      {speakerOptions.length > 0 || excludedCandidates.length > 0 ? <VStack gap={2} data-testid="live-detected-speakers">
+        <span className="eyebrow">{t('@yovoice.live.detectedSpeakers')}</span>
+        <small className="live-binding-tip">{t('@yovoice.live.detectedSpeakersHint')}</small>
+        <HStack gap={2} wrap="wrap">
+          {speakerOptions.map(name => {
+            const item = scriptAnalysis?.speakers.find(entry => entry.name === name);
+            return <HStack key={name} gap={1} vAlign="center" className="live-detected-row">
+              <span className="live-binding-name">{name}</span>
+              <small className="muted">{t('@yovoice.live.speakerSegments', { count: item?.segments ?? 0 })}</small>
+              <Button
+                size="sm"
+                variant="ghost"
+                isIconOnly
+                icon={<X size={14} />}
+                label={t('@yovoice.live.notASpeaker', { name })}
+                data-testid={`live-exclude-speaker-${name}`}
+                onClick={() => setExcludedSpeakers(list => [...list, name])}
+              />
+            </HStack>;
+          })}
+          {excludedCandidates.map(name => <HStack key={`excluded-${name}`} gap={1} vAlign="center" className="live-detected-row is-excluded">
+            <span className="live-binding-name">{name}</span>
+            <small className="muted">{t('@yovoice.live.excludedSpeaker')}</small>
+            <Button
+              size="sm"
+              variant="ghost"
+              isIconOnly
+              icon={<Undo2 size={14} />}
+              label={t('@yovoice.live.undoExclude', { name })}
+              data-testid={`live-undo-exclude-${name}`}
+              onClick={() => setExcludedSpeakers(list => list.filter(entry => entry !== name))}
+            />
+          </HStack>)}
+        </HStack>
+      </VStack> : null}
+      {unmatchedSpeakers.length > 0 ? <p className="live-warning" data-testid="live-unmatched-speakers">
+        {t('@yovoice.live.unmatchedSpeakers', { names: unmatchedSpeakers.join('、') })}
+      </p> : null}
       {bindableSpeakers.length > 0 ? (
         <VStack gap={2} data-testid="live-voice-bindings">
           <span className="eyebrow">{t('@yovoice.live.voiceBindings')}</span>

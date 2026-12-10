@@ -125,11 +125,45 @@ export function startLiveSession(
   title: string,
   liveSpeakers: string[] = [],
   voiceBindings: Record<string, string> = {},
+  excludedSpeakers: string[] = [],
 ): Promise<LiveStartResult> {
   return request<LiveStartResult>('/api/live/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, title, live_speakers: liveSpeakers, voice_bindings: voiceBindings }),
+    body: JSON.stringify({
+      text, title, live_speakers: liveSpeakers, voice_bindings: voiceBindings,
+      excluded_speakers: excludedSpeakers,
+    }),
+  });
+}
+
+export interface LiveScriptSpeaker {
+  name: string;
+  segments: number;
+  is_live: boolean;
+  resolved_voice: string;
+  has_voice: boolean;
+}
+
+export interface LiveScriptAnalysis {
+  is_tagged: boolean;
+  speakers: LiveScriptSpeaker[];
+  // 既不是真人角色、也没有匹配到音色的角色名。
+  unknown: string[];
+  chapters: number;
+  segment_count: number;
+}
+
+/** 解析剧本但不创建会话：新建对话框用它列出识别到的角色，允许用户划掉误识别。 */
+export function analyzeLiveScript(
+  text: string,
+  liveSpeakers: string[] = [],
+  excludedSpeakers: string[] = [],
+): Promise<LiveScriptAnalysis> {
+  return request<LiveScriptAnalysis>('/api/live/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, live_speakers: liveSpeakers, excluded_speakers: excludedSpeakers }),
   });
 }
 

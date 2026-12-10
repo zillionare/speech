@@ -3932,6 +3932,27 @@
   "@yovoice.live.voiceBindings": {
     "defaultMessage": "角色音色绑定"
   },
+  "@yovoice.live.detectedSpeakers": {
+    "defaultMessage": "识别到的角色"
+  },
+  "@yovoice.live.detectedSpeakersHint": {
+    "defaultMessage": "如果正文里的冒号被误认成角色，点 × 划掉，那几行会并入上一段。"
+  },
+  "@yovoice.live.speakerSegments": {
+    "defaultMessage": "{count} 段"
+  },
+  "@yovoice.live.notASpeaker": {
+    "defaultMessage": "「{name}」不是角色"
+  },
+  "@yovoice.live.excludedSpeaker": {
+    "defaultMessage": "已划掉"
+  },
+  "@yovoice.live.undoExclude": {
+    "defaultMessage": "恢复「{name}」为角色"
+  },
+  "@yovoice.live.unmatchedSpeakers": {
+    "defaultMessage": "{names} 没有匹配到音色，将使用默认声音朗读。"
+  },
   "@yovoice.live.voiceBindingsHint": {
     "defaultMessage": "可选：把剧本角色绑定到指定音色；留空则沿用角色库 / 音色库的默认解析。"
   },

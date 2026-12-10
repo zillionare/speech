@@ -3932,6 +3932,27 @@
   "@yovoice.live.voiceBindings": {
     "defaultMessage": "Role voice bindings"
   },
+  "@yovoice.live.detectedSpeakers": {
+    "defaultMessage": "Detected speakers"
+  },
+  "@yovoice.live.detectedSpeakersHint": {
+    "defaultMessage": "If a colon in the body was mistaken for a speaker, press × to drop it; those lines join the previous paragraph."
+  },
+  "@yovoice.live.speakerSegments": {
+    "defaultMessage": "{count} segments"
+  },
+  "@yovoice.live.notASpeaker": {
+    "defaultMessage": "\"{name}\" is not a speaker"
+  },
+  "@yovoice.live.excludedSpeaker": {
+    "defaultMessage": "Dropped"
+  },
+  "@yovoice.live.undoExclude": {
+    "defaultMessage": "Restore \"{name}\" as a speaker"
+  },
+  "@yovoice.live.unmatchedSpeakers": {
+    "defaultMessage": "{names} have no matching voice and will read with the default voice."
+  },
   "@yovoice.live.voiceBindingsHint": {
     "defaultMessage": "Optional: bind a script role to a specific voice. Leave empty to use the character/voice library default."
   },

@@ -162,6 +162,26 @@ class EmbeddedASRTranscribeTests(unittest.TestCase):
         self.assertEqual(result.text, "繁体中文")
         self.assertEqual(result.raw_segments[0]["text"], "这是一段")
 
+    def test_transcribe_passes_context_prompt_to_remote_backend(self):
+        """分块转写要把已识别文本/热词作为 prompt 发给远程后端。"""
+        asr = EmbeddedASR(ASRConfig())
+        seen: dict[str, str] = {}
+
+        def _mock(audio_np, cfg, prompt=""):
+            seen["prompt"] = prompt
+            return {"text": "我是 Aaron", "segments": []}
+
+        asr._model = _mock
+        asyncio.run(asr.transcribe_chunk(b"\x00\x00" * 16000, prompt="Aaron、宽粉"))
+        self.assertEqual(seen["prompt"], "Aaron、宽粉")
+
+    def test_transcribe_falls_back_for_backends_without_prompt(self):
+        """本地后端（mlx / faster-whisper）不接受 prompt，应回退到两参数调用。"""
+        asr = EmbeddedASR(ASRConfig())
+        asr._model = lambda audio_np, cfg: {"text": "本地", "segments": []}
+        result = asyncio.run(asr.transcribe_chunk(b"\x00\x00" * 16000, prompt="Aaron"))
+        self.assertEqual(result.text, "本地")
+
     def test_transcribe_empty_pcm(self):
         """Empty PCM returns empty text, confidence=0."""
         asr = EmbeddedASR(ASRConfig())

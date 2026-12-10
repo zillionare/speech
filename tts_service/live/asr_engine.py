@@ -83,8 +83,15 @@ def _post_transcription(
     model: str,
     language: str,
     timeout: float,
+    prompt: str = "",
 ) -> dict:
-    """POST a WAV chunk to an OpenAI-compatible /v1/audio/transcriptions endpoint."""
+    """POST a WAV chunk to an OpenAI-compatible /v1/audio/transcriptions endpoint.
+
+    ``prompt`` 是本次录音已识别出的文本（或剧本里的人名/术语）。分块转写时
+    每一块都是独立请求，模型看不到前一句，像 “Aaron” 这样的专有名词很容易被
+    听成同音字（实测被识别为「艾瑞」，对齐度只有 83%）。把上文带进去能显著
+    改善人名、术语和断句的连贯性。
+    """
     boundary = "----SpeechStudioASR" + uuid.uuid4().hex
     parts: list[bytes] = []
 
@@ -101,6 +108,8 @@ def _post_transcription(
     if language:
         add_field("language", language)
     add_field("response_format", "json")
+    if prompt:
+        add_field("prompt", prompt)
     parts.append(
         (
             f'--{boundary}\r\n'
@@ -443,7 +452,7 @@ class EmbeddedASR:
             model_name = self.cfg.remote_model or "whisper-1"
             self._set_progress(status="loading", message=f"正在连接远程 ASR 服务 {base_url}")
 
-            def _remote_transcribe(audio_np: np.ndarray, cfg: ASRConfig) -> dict:
+            def _remote_transcribe(audio_np: np.ndarray, cfg: ASRConfig, prompt: str = "") -> dict:
                 return _post_transcription(
                     audio_np,
                     base_url=base_url,
@@ -451,20 +460,28 @@ class EmbeddedASR:
                     model=model_name,
                     language=cfg.language,
                     timeout=cfg.remote_timeout,
+                    prompt=prompt,
                 )
 
             self._model = _remote_transcribe
         else:
             raise RuntimeError(f"未知 ASR backend: {backend}")
 
-    def _do_transcribe(self, audio_np: np.ndarray) -> dict:
+    def _do_transcribe(self, audio_np: np.ndarray, prompt: str = "") -> dict:
         """Call the backend's transcribe function and return raw result dict."""
         if self._model is None:
             return {"text": "", "segments": []}
-        return self._model(audio_np, self.cfg)
+        try:
+            return self._model(audio_np, self.cfg, prompt)
+        except TypeError:
+            # 非远程后端（mlx / faster-whisper）不接受 prompt。
+            return self._model(audio_np, self.cfg)
 
-    async def transcribe_chunk(self, pcm_bytes: bytes) -> ASRResult:
-        """Transcribe a chunk of 16kHz mono PCM audio (16-bit signed)."""
+    async def transcribe_chunk(self, pcm_bytes: bytes, prompt: str = "") -> ASRResult:
+        """Transcribe a chunk of 16kHz mono PCM audio (16-bit signed).
+
+        ``prompt`` 是此前已识别的文本或剧本热词，用来给分块转写补上下文。
+        """
         if not pcm_bytes:
             return ASRResult(text="", audio_ms=0, confidence=0.0)
 
@@ -477,7 +494,7 @@ class EmbeddedASR:
 
         loop = asyncio.get_event_loop()
         try:
-            result = await loop.run_in_executor(None, self._do_transcribe, audio_np)
+            result = await loop.run_in_executor(None, self._do_transcribe, audio_np, prompt)
             text = _to_simplified((result.get("text") or "").strip())
             segments = [
                 {**segment, "text": _to_simplified(segment.get("text", ""))}

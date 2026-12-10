@@ -1870,6 +1870,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "last_voice_at": 0.0,
             "last_asr_at": 0.0,
         }
+        # 分块转写没有上下文，人名极易被同音字替代（Aaron → 艾瑞）。
+        # 剧本里的角色名与绑定音色是最可靠的热词，放在 prompt 里喂给识别器。
+        asr_hotwords = "、".join(dict.fromkeys(
+            str(name).strip()
+            for name in (
+                [seg.get("speaker") for seg in session.get("segments") or []]
+                + list((session.get("voice_bindings") or {}).values())
+            )
+            if str(name or "").strip()
+        ))
         asr_queue: asyncio.Queue = asyncio.Queue()
         auto_done_event = asyncio.Event()
 
@@ -2439,7 +2449,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     active = samples[: int(loud[-1]) + 1].astype(np.float64)
                     if float(np.sqrt(np.mean(active ** 2))) < 150:
                         continue
-                    result = await asr.transcribe_chunk(chunk)
+                    # 把已识别文本的尾部 + 剧本热词作为上下文：
+                    # 远程分块转写彼此独立，带上文能显著减少同音字。
+                    tail = record_state["transcript"][-80:]
+                    asr_prompt = " ".join(part for part in (asr_hotwords, tail) if part)
+                    result = await asr.transcribe_chunk(chunk, prompt=asr_prompt)
                     if generation != record_state["generation"] or not result.text:
                         continue
                     chunk_text = result.text.strip()

@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import soundfile as sf
 
 from ..config import Config
@@ -20,18 +21,104 @@ from .base import (
     BaseEngine,
     GenerationResult,
     _apply_audio_effects,
+    _normalize_speed,
     _parse_tagged_dialogue,
     _strip_markdown_headings,
     generate_single_with_pauses,
 )
 
 
+# IndexTTS 会从参考音频里学到停顿节奏。参考音频如果本身一句一停，合成结果也会
+# 在毫无标点的地方顿一下（实测在“是因为/过去一年”中间出现 200ms 静音）。
+# 上传前把参考音频里过长的内部静音压短，保留一点呼吸，避免模型复刻这种断句。
+_REF_MIN_SILENCE_MS = 120
+_REF_KEEP_SILENCE_MS = 40
+
+
+def _smooth_reference_pauses(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Shorten long internal silences in a reference clip without touching speech."""
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        mono = audio.mean(axis=1)
+    else:
+        mono = audio
+    if mono.size == 0 or sample_rate <= 0:
+        return audio
+
+    frame = max(1, int(round(sample_rate * 0.01)))
+    frame_count = mono.size // frame
+    if frame_count < 10:
+        return audio
+    frames = mono[: frame_count * frame].reshape(frame_count, frame)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak = float(np.max(np.abs(mono)))
+    noise_floor = float(np.percentile(rms, 10))
+    threshold = max(noise_floor * 2.5, peak * 0.012)
+    quiet = rms < threshold
+    if not np.any(quiet):
+        return audio
+
+    runs: list[tuple[int, int]] = []
+    index = 0
+    while index < frame_count:
+        if not quiet[index]:
+            index += 1
+            continue
+        end = index + 1
+        while end < frame_count and quiet[end]:
+            end += 1
+        if end - index >= max(1, int(round(_REF_MIN_SILENCE_MS / 10))):
+            runs.append((index, end))
+        index = end
+
+    # Leading/trailing silence is harmless; only remove pauses between speech.
+    runs = [(start, end) for start, end in runs if start > 0 and end < frame_count]
+    if not runs:
+        return audio
+
+    keep_samples = max(1, int(round(sample_rate * _REF_KEEP_SILENCE_MS / 1000)))
+    parts: list[np.ndarray] = []
+    cursor = 0
+    for start, end in runs:
+        begin = start * frame
+        finish = end * frame
+        parts.append(audio[cursor:begin])
+        gap = finish - begin
+        keep_begin = begin + max(0, (gap - keep_samples) // 2)
+        parts.append(audio[keep_begin:keep_begin + keep_samples])
+        cursor = finish
+    parts.append(audio[cursor:])
+    return np.concatenate(parts).astype(np.float32, copy=False)
+
+
+def _reference_upload_bytes(wav_path: Path) -> bytes:
+    """Read a reference clip and shorten internal pauses before uploading it."""
+    raw = wav_path.read_bytes()
+    try:
+        with sf.SoundFile(str(wav_path)) as handle:
+            audio = handle.read(dtype="float32", always_2d=True)
+            sample_rate = handle.samplerate
+            subtype = handle.subtype or "PCM_16"
+        smoothed = _smooth_reference_pauses(audio, sample_rate)
+        if smoothed.shape[0] == audio.shape[0]:
+            return raw
+        buffer = io.BytesIO()
+        sf.write(buffer, smoothed, sample_rate, format="WAV", subtype=subtype)
+        return buffer.getvalue()
+    except Exception:
+        # A malformed/unsupported file should fail on the server with its own
+        # error instead of blocking the upload here.
+        return raw
+
+
 class YovoiceRemoteEngine(BaseEngine):
     """Uploads a local reference voice to yovoice, then requests generation."""
 
-    DEFAULT_BASE_URL = "http://192.168.0.102:8080"
+    DEFAULT_BASE_URL = "http://192.168.2.102:8080"
     DEFAULT_MODEL_ID = "index-2.5-q8"
     DEFAULT_SAMPLE_RATE = 24000
+    # IndexTTS 原生支持 `speed`，交给模型控制节奏比事后 atempo 更自然。
+    supports_speed = True
 
     @property
     def sample_rate(self) -> int:
@@ -69,6 +156,7 @@ class YovoiceRemoteEngine(BaseEngine):
         voice: Optional[str],
         output_format: str = "wav",
         instructions: Optional[str] = None,
+        speed: Optional[float] = None,
     ) -> GenerationResult:
         speaker, wav_path, ref_text = self._resolve_voice(voice)
         start = time.perf_counter()
@@ -79,6 +167,7 @@ class YovoiceRemoteEngine(BaseEngine):
             ref_text=ref_text,
             output_format=output_format,
             instructions=instructions,
+            speed=speed,
         )
         generation_seconds = time.perf_counter() - start
         duration_seconds = self._estimate_duration(audio_bytes)
@@ -187,8 +276,7 @@ class YovoiceRemoteEngine(BaseEngine):
         if cached:
             return cached
 
-        with open(wav_path, "rb") as handle:
-            audio_bytes = handle.read()
+        audio_bytes = _reference_upload_bytes(wav_path)
         name = urllib.parse.quote(speaker, safe="")
         request = urllib.request.Request(
             f"{self.base_url}/v1/voices?name={name}",
@@ -227,6 +315,7 @@ class YovoiceRemoteEngine(BaseEngine):
         ref_text: str,
         output_format: str,
         instructions: Optional[str] = None,
+        speed: Optional[float] = None,
     ) -> bytes:
         voice_id = self._ensure_voice_id(speaker, wav_path)
         payload = {
@@ -234,6 +323,14 @@ class YovoiceRemoteEngine(BaseEngine):
             "modelId": self.model_id,
             "voiceId": voice_id,
         }
+        # 参考音频的转写稿能帮助模型对齐音色与韵律；没有转写时不发这个字段，
+        # 让运行时自行处理（见 IndexTTS 的 referenceText 参数）。
+        transcript = (ref_text or "").strip()
+        if transcript:
+            payload["referenceText"] = transcript
+        pace = _normalize_speed(speed) if speed is not None else 1.0
+        if abs(pace - 1.0) > 1e-3:
+            payload["speed"] = pace
         request = urllib.request.Request(
             f"{self.base_url}/v1/generate",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

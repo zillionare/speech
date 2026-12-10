@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -22,10 +23,16 @@ from tts_service.pause_plan import (  # noqa: E402
     pause_after_text,
     plan_boundary_pauses,
     split_beats,
+    split_sentences,
 )
 
 
-def _wav(seconds: float, rate: int = 24000, tone_seconds: float | None = None) -> bytes:
+def _wav(
+    seconds: float,
+    rate: int = 24000,
+    tone_seconds: float | None = None,
+    gap: tuple[float, float] | None = None,
+) -> bytes:
     """WAV with a sine tone, optionally padded with silence on both sides."""
     tone_seconds = seconds if tone_seconds is None else tone_seconds
     audio = np.zeros(int(rate * seconds), dtype=np.float32)
@@ -33,6 +40,10 @@ def _wav(seconds: float, rate: int = 24000, tone_seconds: float | None = None) -
     frames = int(rate * tone_seconds)
     t = np.arange(frames) / rate
     audio[start:start + frames] = 0.5 * np.sin(2 * np.pi * 440.0 * t)
+    if gap is not None:
+        gap_start = int(rate * gap[0])
+        gap_frames = int(rate * gap[1])
+        audio[gap_start:gap_start + gap_frames] = 0.0
     buffer = io.BytesIO()
     sf.write(buffer, audio, rate, format="WAV", subtype="PCM_16")
     return buffer.getvalue()
@@ -65,6 +76,7 @@ class PauseValueTests(unittest.TestCase):
     def test_punctuation_sets_the_base_pause(self):
         values = [
             pause_after_text("好，", self.settings),
+            pause_after_text("好：", self.settings),
             pause_after_text("好；", self.settings),
             pause_after_text("好。", self.settings),
             pause_after_text("好？", self.settings),
@@ -72,6 +84,13 @@ class PauseValueTests(unittest.TestCase):
         ]
         self.assertEqual(values, sorted(values))
         self.assertLess(values[0], values[1])
+
+    def test_colon_gets_its_own_layer_between_comma_and_semicolon(self):
+        comma = pause_after_text("好，", self.settings)
+        colon = pause_after_text("选题是：", self.settings)
+        semicolon = pause_after_text("好；", self.settings)
+        self.assertLess(comma, colon)
+        self.assertLess(colon, semicolon)
 
     def test_short_sentence_gets_a_tighter_breath(self):
         self.assertLess(
@@ -127,6 +146,43 @@ class BoundaryPauseTests(unittest.TestCase):
         self.assertTrue(all(gap > 0 for gap in gaps[1:]))
 
 
+class SentenceSplitTests(unittest.TestCase):
+    """整句合成：只按句末切分，句内标点不再单独送进引擎。"""
+
+    def test_clause_punctuation_keeps_the_sentence_whole(self):
+        text = "好的，我们开始吧，请大家安静下来听我说完这段话。"
+        self.assertEqual(split_sentences(text), [text])
+
+    def test_long_unpunctuated_sentence_is_not_broken_into_phrases(self):
+        text = "我们今天的节目想聊一聊人工智能技术在后端服务中的应用场景和未来发展趋势"
+        self.assertEqual(split_sentences(text), [text])
+
+    def test_sentence_endings_still_split_and_closers_stay_attached(self):
+        text = "他说：“好。”然后走了！你明白吗？"
+        self.assertEqual(
+            split_sentences(text),
+            ["他说：“好。”", "然后走了！", "你明白吗？"],
+        )
+
+    def test_number_time_and_domain_do_not_split(self):
+        text = "版本 v0.9.1 在 nof1.ai 上跑，比例 3.5，会议定在 10:30 开始。"
+        self.assertEqual(split_sentences(text), [text])
+
+    def test_run_on_sentence_is_capped_at_a_clause(self):
+        text = "这是一个很长很长的句子，" * 12
+        chunks = split_sentences(text, max_chars=60)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 60 for chunk in chunks))
+        self.assertEqual("".join(chunks), text)
+
+    def test_pause_plan_only_counts_sentence_boundaries(self):
+        texts = split_sentences("甲，乙：丙。丁，戊。")
+        gaps = intra_pauses(texts, PauseSettings(jitter=0.0))
+        self.assertEqual(len(gaps), 2)
+        self.assertEqual(gaps[0], 0.0)
+        self.assertGreater(gaps[1], 0)
+
+
 class PerformanceConfigTests(unittest.TestCase):
     def test_defaults_are_natural(self):
         from tts_service.config import Config
@@ -134,6 +190,7 @@ class PerformanceConfigTests(unittest.TestCase):
         pauses = Config().performance.pauses
         self.assertEqual(pauses.style, "natural")
         self.assertGreater(pauses.period_ms, pauses.comma_ms)
+        self.assertGreater(pauses.colon_ms, pauses.comma_ms)
 
     def test_nested_yaml_values_are_parsed(self):
         from tts_service.config import Config
@@ -149,15 +206,23 @@ class PerformanceConfigTests(unittest.TestCase):
 class _StubEngine:
     """Returns a fixed WAV per call and records the text it was asked for."""
 
-    def __init__(self, seconds: float = 1.0, tone_seconds: float | None = None):
+    def __init__(
+        self,
+        seconds: float = 1.0,
+        tone_seconds: float | None = None,
+        gap: tuple[float, float] | None = None,
+    ):
         self.seconds = seconds
         self.tone_seconds = tone_seconds
+        self.gap = gap
         self.calls: list[str] = []
 
-    def generate_single(self, text, voice, output_format="wav", instructions=None):
+    def generate_single(self, text, voice, output_format="wav", instructions=None, speed=None):
         self.calls.append(text)
         return GenerationResult(
-            audio_bytes=_wav(self.seconds, tone_seconds=self.tone_seconds),
+            audio_bytes=_wav(
+                self.seconds, tone_seconds=self.tone_seconds, gap=self.gap,
+            ),
             output_format="wav",
             generation_seconds=0.01,
             duration_seconds=self.seconds,
@@ -167,6 +232,20 @@ class _StubEngine:
                 used_default=False,
             )],
         )
+
+
+class _SpeedStubEngine(_StubEngine):
+    """Pretends to be an engine that changes pace natively (IndexTTS)."""
+
+    supports_speed = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.speeds: list[float] = []
+
+    def generate_single(self, text, voice, output_format="wav", instructions=None, speed=None):
+        self.speeds.append(speed)
+        return super().generate_single(text, voice, output_format, instructions)
 
 
 class BeatSynthesisTests(unittest.TestCase):
@@ -200,6 +279,31 @@ class BeatSynthesisTests(unittest.TestCase):
         self.assertEqual(engine.calls, ["只有一句话。"])
         self.assertEqual(result.segment_count, 1)
 
+    def test_inner_punctuation_adds_silence_without_another_engine_call(self):
+        # The model already left a 150 ms gap at the comma; the post-processor
+        # only extends that gap instead of cutting fresh silence into a word.
+        engine = _StubEngine(seconds=1.4, gap=(0.65, 0.15))
+        settings = PauseSettings(jitter=0.0, comma_ms=400)
+        result = generate_single_with_pauses(
+            engine, "甲，乙。", voice="A", pause_settings=settings,
+        )
+        # 整句一次合成，逗号停顿由后处理插入。
+        self.assertEqual(engine.calls, ["甲，乙。"])
+        self.assertEqual(result.segment_count, 1)
+        self.assertGreater(result.duration_seconds, 1.5)
+        self.assertLess(result.duration_seconds, 1.75)
+
+    def test_no_pause_is_cut_into_continuous_speech(self):
+        # Without a real gap the comma pause is dropped: cutting silence into
+        # running speech is heard as a stutter.
+        engine = _StubEngine(seconds=1.0)
+        result = generate_single_with_pauses(
+            engine, "甲，乙。", voice="A",
+            pause_settings=PauseSettings(jitter=0.0, comma_ms=400),
+        )
+        self.assertEqual(engine.calls, ["甲，乙。"])
+        self.assertAlmostEqual(result.duration_seconds, 1.0, places=2)
+
     def test_fixed_style_uses_one_engine_call(self):
         engine = _StubEngine()
         result = generate_single_with_pauses(
@@ -209,6 +313,34 @@ class BeatSynthesisTests(unittest.TestCase):
         self.assertEqual(engine.calls, ["甲。乙。"])
         self.assertEqual(result.segment_count, 1)
         self.assertEqual(result.duration_seconds, 1.0)
+
+
+class SpeedTests(unittest.TestCase):
+    def test_native_engine_receives_the_requested_speed(self):
+        engine = _SpeedStubEngine()
+        result = generate_single_with_pauses(
+            engine, "只有一句话。", voice="A",
+            pause_settings=PauseSettings(jitter=0.0), speed=0.75,
+        )
+        self.assertEqual(engine.speeds, [0.75])
+        # 原生变速由模型完成，时长不做二次换算。
+        self.assertAlmostEqual(result.duration_seconds, 1.0, places=2)
+
+    def test_speed_is_clamped_to_the_supported_range(self):
+        engine = _SpeedStubEngine()
+        generate_single_with_pauses(engine, "只有一句话。", voice="A", speed=9.0)
+        self.assertEqual(engine.speeds, [2.0])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_non_native_engine_is_time_stretched(self):
+        engine = _StubEngine()
+        result = generate_single_with_pauses(
+            engine, "只有一句话。", voice="A",
+            pause_settings=PauseSettings(jitter=0.0), speed=0.5,
+        )
+        self.assertAlmostEqual(result.duration_seconds, 2.0, places=2)
+        audio, rate = sf.read(io.BytesIO(result.audio_bytes), always_2d=True)
+        self.assertAlmostEqual(audio.shape[0] / float(rate), 2.0, places=1)
 
 
 if __name__ == "__main__":

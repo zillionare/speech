@@ -18,7 +18,8 @@ import soundfile as sf
 
 from ..config import PauseSettings
 from ..models import SpeakerResolution
-from ..pause_plan import intra_pauses, split_beats
+from ..pause_align import has_inner_pause, insert_inner_pauses
+from ..pause_plan import intra_pauses, split_sentences
 
 
 # Parse lines like: Speaker: text
@@ -296,6 +297,10 @@ class GenerationResult:
 
 class BaseEngine(ABC):
     """Abstract base class for TTS engines."""
+
+    # Engines that speak slower/faster natively (e.g. IndexTTS `speed`) set
+    # this; everyone else gets a pitch-preserving ffmpeg time-stretch instead.
+    supports_speed: bool = False
 
     @property
     @abstractmethod
@@ -753,6 +758,104 @@ def _convert_audio_bytes(data: bytes, output_format: str) -> bytes:
         return target.read_bytes()
 
 
+MIN_SPEED = 0.5
+MAX_SPEED = 2.0
+
+
+def _normalize_speed(speed: Any) -> float:
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    return max(MIN_SPEED, min(value, MAX_SPEED))
+
+
+def _speed_filters(speed: float) -> str:
+    """atempo filter chain covering the full 0.5–2.0× range."""
+    factors: list[float] = []
+    remaining = speed
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    factors.append(remaining)
+    return ",".join(f"atempo={factor:.6f}" for factor in factors)
+
+
+def _apply_speed_bytes(data: bytes, output_format: str, speed: float) -> bytes:
+    """Change pace without shifting pitch (ffmpeg atempo)."""
+    speed = _normalize_speed(speed)
+    if abs(speed - 1.0) < 1e-3:
+        return data
+    with tempfile.TemporaryDirectory() as tmpdir:
+        source = Path(tmpdir) / "source.wav"
+        target = Path(tmpdir) / f"target.{output_format}"
+        source.write_bytes(data)
+        subprocess.run(
+            [
+                _FFMPEG_PATH, "-y", "-i", str(source),
+                "-filter:a", _speed_filters(speed), str(target),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return target.read_bytes()
+
+
+def _generate_beat(
+    engine: BaseEngine,
+    text: str,
+    voice: Optional[str],
+    output_format: str,
+    instructions: Optional[str],
+    speed: float,
+    native_speed: bool,
+) -> GenerationResult:
+    """One engine call, passing *speed* natively when the engine understands it."""
+    if native_speed and abs(speed - 1.0) > 1e-3:
+        return engine.generate_single(
+            text=text,
+            voice=voice,
+            output_format=output_format,
+            instructions=instructions,
+            speed=speed,
+        )
+    return engine.generate_single(
+        text=text,
+        voice=voice,
+        output_format=output_format,
+        instructions=instructions,
+    )
+
+
+def _scaled_single_result(
+    engine: BaseEngine,
+    text: str,
+    voice: Optional[str],
+    output_format: str,
+    instructions: Optional[str],
+    speed: float,
+    native_speed: bool,
+) -> GenerationResult:
+    """Synthesize one unit and time-stretch it when speed is not native."""
+    result = _generate_beat(engine, text, voice, output_format, instructions, speed, native_speed)
+    if native_speed or abs(speed - 1.0) < 1e-3:
+        return result
+    audio = _apply_speed_bytes(result.audio_bytes, result.output_format, speed)
+    return GenerationResult(
+        audio_bytes=audio,
+        output_format=result.output_format,
+        generation_seconds=result.generation_seconds,
+        duration_seconds=result.duration_seconds / speed,
+        resolved_speakers=result.resolved_speakers,
+        segment_count=result.segment_count,
+    )
+
+
 def generate_single_with_pauses(
     engine: BaseEngine,
     text: str,
@@ -760,43 +863,69 @@ def generate_single_with_pauses(
     output_format: str = "wav",
     instructions: Optional[str] = None,
     pause_settings: Optional[PauseSettings] = None,
+    speed: float = 1.0,
 ) -> GenerationResult:
-    """Synthesize one segment beat-by-beat with planned pauses in between.
+    """Synthesize whole sentences, then insert pauses at inner punctuation.
 
-    Engines pad a whole paragraph with little or no inter-sentence silence, so
-    a paragraph sounds rushed.  Splitting at sentence boundaries and joining
-    the clips with text-derived pauses gives the delivery room to breathe.
-    A single beat (or ``style == "fixed"``) falls back to one plain call.
+    Splitting at every comma gives clean pauses but hands the model only one
+    clause at a time; every clause then ends like a standalone sentence and
+    the intonation flattens.  Instead we keep each sentence in one engine call
+    (the model sees the full context) and add the planned silence afterwards
+    (:mod:`tts_service.pause_align`), snapped to a syllable valley.
+
+    *speed* is forwarded to engines that support it natively (IndexTTS via
+    yovoice); other engines get a pitch-preserving ffmpeg time-stretch.
+    A single sentence without inner punctuation (or ``style == "fixed"``)
+    falls back to one plain call.
     """
     settings = pause_settings or _engine_pause_settings(engine)
-    beats = split_beats(text, max_chars=getattr(settings, "max_beat_chars", 40))
-    if len(beats) <= 1 or getattr(settings, "style", "natural") == "fixed":
-        return engine.generate_single(
-            text=text,
-            voice=voice,
-            output_format=output_format,
-            instructions=instructions,
+    speed = _normalize_speed(speed)
+    native_speed = bool(getattr(engine, "supports_speed", False))
+    if (
+        getattr(settings, "style", "natural") == "fixed"
+        or not getattr(engine, "split_sentences_for_pauses", True)
+    ):
+        sentences = [text]
+    else:
+        sentences = split_sentences(text)
+    if not sentences:
+        return _scaled_single_result(
+            engine, text, voice, output_format, instructions, speed, native_speed,
+        )
+    if len(sentences) == 1 and not has_inner_pause(sentences[0], settings):
+        return _scaled_single_result(
+            engine,
+            sentences[0],
+            voice,
+            output_format,
+            instructions,
+            speed,
+            native_speed,
         )
 
     audio_parts: list[bytes] = []
     total_gen_seconds = 0.0
     all_resolutions: list[SpeakerResolution] = []
     seen_speakers: set[str] = set()
-    for beat in beats:
-        result = engine.generate_single(
-            text=beat,
-            voice=voice,
-            output_format="wav",
-            instructions=instructions,
+    for sentence in sentences:
+        result = _generate_beat(
+            engine, sentence, voice, "wav", instructions, speed, native_speed,
         )
-        audio_parts.append(result.audio_bytes)
+        part = result.audio_bytes
+        if not native_speed and abs(speed - 1.0) > 1e-3:
+            part = _apply_speed_bytes(part, "wav", speed)
+        part = _insert_inner_pauses(
+            part, sentence, settings, seed=voice or text,
+            salt=len(audio_parts), speed=speed,
+        )
+        audio_parts.append(part)
         total_gen_seconds += result.generation_seconds
         for spk in result.resolved_speakers:
             if spk.resolved_voice not in seen_speakers:
                 seen_speakers.add(spk.resolved_voice)
                 all_resolutions.append(spk)
 
-    gaps = intra_pauses(beats, settings, seed=voice or text)
+    gaps = intra_pauses(sentences, settings, seed=voice or text)
 
     # Assemble in memory so planned pauses stay sample-accurate.
     parsed = [_read_wav_float(part) for part in audio_parts]
@@ -836,8 +965,32 @@ def generate_single_with_pauses(
         generation_seconds=total_gen_seconds,
         duration_seconds=duration_seconds,
         resolved_speakers=all_resolutions,
-        segment_count=len(beats),
+        segment_count=len(sentences),
     )
+
+
+def _insert_inner_pauses(
+    part: bytes,
+    sentence: str,
+    settings: PauseSettings,
+    seed: object = 0,
+    salt: object = 0,
+    speed: float = 1.0,
+) -> bytes:
+    """Add the planned inner-punctuation silence to one sentence clip."""
+    parsed = _read_wav_float(part)
+    if parsed is None:
+        return part
+    audio, rate = parsed
+    audio = _trim_silence_array(audio, rate)
+    audio, inserted = insert_inner_pauses(
+        audio, rate, sentence, settings, seed=seed, salt=salt, speed=speed,
+    )
+    if not inserted:
+        return part
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, rate, format="WAV", subtype="PCM_16")
+    return buffer.getvalue()
 
 
 def _wav_duration_from_bytes(data: bytes) -> float:

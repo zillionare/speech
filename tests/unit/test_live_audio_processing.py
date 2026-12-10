@@ -10,7 +10,11 @@ from pathlib import Path
 
 import numpy as np
 
-from tts_service.audio_processing import normalize_wav_loudness
+from tts_service.audio_processing import (
+    compress_long_silences,
+    detect_long_silences,
+    normalize_wav_loudness,
+)
 from tts_service.server import _ensure_live_preview_normalized, _merge_live_audio
 
 
@@ -113,6 +117,50 @@ class LiveAudioProcessingTests(unittest.TestCase):
         self.assertGreater(_rms_db(after), _rms_db(before) + 10)
         saved = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
         self.assertTrue(saved["segments"][0]["loudness_normalized"])
+
+
+class LongPauseDetectionTests(unittest.TestCase):
+    """句内长停顿只检测、压缩必须由用户确认后调用。"""
+
+    rate = 24000
+
+    def _tone(self, seconds: float = 1.0) -> np.ndarray:
+        positions = np.arange(int(self.rate * seconds), dtype=np.float32) / self.rate
+        return (0.2 * np.sin(2 * np.pi * 220 * positions)).astype(np.float32)
+
+    def test_detects_internal_silence_over_threshold(self):
+        audio = np.concatenate([
+            self._tone(), np.zeros(self.rate * 3, dtype=np.float32), self._tone(),
+        ])
+        regions = detect_long_silences(audio, self.rate)
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0]["duration_ms"], 3000)
+        self.assertAlmostEqual(regions[0]["start_ms"], 1000, delta=40)
+
+    def test_ignores_short_and_edge_silence(self):
+        short = np.concatenate([
+            self._tone(), np.zeros(int(self.rate * 0.6), dtype=np.float32), self._tone(),
+        ])
+        self.assertEqual(detect_long_silences(short, self.rate), [])
+        padded = np.concatenate([
+            np.zeros(self.rate, dtype=np.float32),
+            self._tone(),
+            np.zeros(self.rate * 2, dtype=np.float32),
+        ])
+        self.assertEqual(detect_long_silences(padded, self.rate), [])
+
+    def test_compress_caps_to_target_with_room_tone(self):
+        audio = np.concatenate([
+            self._tone(), np.zeros(self.rate * 3, dtype=np.float32), self._tone(),
+        ])
+        merged, regions = compress_long_silences(audio, self.rate)
+        self.assertEqual(len(regions), 1)
+        self.assertAlmostEqual(len(merged) / self.rate, 2.5, delta=0.05)
+        self.assertEqual(detect_long_silences(merged, self.rate), [])
+        mid = merged[int(self.rate * 1.1):int(self.rate * 1.4)]
+        floor = float(np.sqrt(np.mean(mid ** 2)))
+        self.assertGreater(floor, 0.0)
+        self.assertLess(floor, 0.002)
 
 
 if __name__ == "__main__":

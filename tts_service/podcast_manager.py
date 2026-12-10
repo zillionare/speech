@@ -177,6 +177,7 @@ class PodcastManager:
         text: Optional[str] = None,
         speaker: Optional[str] = None,
         tone: Optional[str] = None,
+        speed: Optional[float] = None,
         pre_pause: Optional[float] = None,
         post_pause: Optional[float] = None,
         bgm_filename: Optional[str] = None,
@@ -198,6 +199,8 @@ class PodcastManager:
             seg.speaker = speaker
         if tone is not None:
             seg.tone = tone
+        if speed is not None:
+            seg.speed = max(0.5, min(float(speed), 2.0))
         if pre_pause is not None:
             seg.pre_pause = pre_pause
         if post_pause is not None:
@@ -241,6 +244,7 @@ class PodcastManager:
                 voice=resolved.speaker,
                 output_format=project.output_format,
                 pause_settings=self.pause_settings,
+                speed=float(seg.speed or 1.0),
             )
         except Exception as exc:
             seg.status = "error"

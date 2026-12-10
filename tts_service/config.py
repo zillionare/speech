@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class LiveConfig(BaseModel):
@@ -154,20 +154,36 @@ class PauseSettings(BaseModel):
 
     Values are milliseconds.  ``style`` scales every pause so a whole project
     can be made tighter or more laid-back without editing the script.
+
+    Pauses are layered by punctuation strength: 逗号 (comma) < 冒号 (colon) <
+    分号 < 句号 (period).  The sentence is synthesized in one piece and the
+    planned silence is inserted afterwards, so the model keeps the sentence
+    context instead of reading each clause as a standalone utterance.
+
+    ``colon_ms`` is its own layer because a colon introduces an explanation or
+    a list: readers expect a longer beat there than at an ordinary comma.
     """
 
     style: Literal["natural", "compact", "relaxed", "fixed"] = "natural"
-    comma_ms: int = 160
-    semicolon_ms: int = 240
-    period_ms: int = 380
-    question_ms: int = 440
-    ellipsis_ms: int = 650
-    paragraph_extra_ms: int = 200
-    speaker_change_ms: int = 500
-    section_ms: int = 1200
-    jitter: float = Field(default=0.12, ge=0.0, le=0.5)
-    max_ms: int = 1600
+    comma_ms: int = 300
+    colon_ms: int = 380
+    semicolon_ms: int = 480
+    period_ms: int = 700
+    question_ms: int = 760
+    ellipsis_ms: int = 1000
+    paragraph_extra_ms: int = 250
+    speaker_change_ms: int = 650
+    section_ms: int = 1400
+    jitter: float = Field(default=0.08, ge=0.0, le=0.5)
+    max_ms: int = 2000
     max_beat_chars: int = 40
+
+    @model_validator(mode="after")
+    def _keep_pause_hierarchy(self) -> "PauseSettings":
+        """强制「逗号 < 冒号」：配置写错也不至于让小停顿盖过大停顿。"""
+        if int(self.colon_ms) <= int(self.comma_ms):
+            self.colon_ms = int(self.comma_ms) + 20
+        return self
 
 
 class PerformanceConfig(BaseModel):

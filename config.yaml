@@ -9,7 +9,7 @@ model:
   use_semantic: true
   use_coreml_semantic: false
   use_remote_qwen: true
-  qwen_base_url: http://192.168.0.102:8000
+  qwen_base_url: http://192.168.2.102:8000
   qwen_model_id: Qwen3-TTS-12Hz-1.7B-Base-8bit
   minimax_api_mode: native
   minimax_base_url: https://api.minimaxi.com
@@ -19,7 +19,7 @@ model:
   minimax_speed: 1.0
   minimax_volume: 1.0
   minimax_pitch: 0
-  omnivoice_base_url: http://192.168.0.102:8002
+  omnivoice_base_url: http://192.168.2.102:8002
   omnivoice_model_id: k2-fsa/OmniVoice
   max_segment_chars: 500
   stereo: true
@@ -70,23 +70,26 @@ asr:
   qwen3_num_threads: 4
   qwen3_max_new_tokens: 512
   qwen3_hotwords: ''
-  remote_base_url: http://192.168.0.102:8000
+  remote_base_url: http://192.168.2.102:8000
   remote_api_key: '1234'
   remote_model: Qwen3-ASR-0.6B-MLX-8bit
   remote_timeout: 60.0
 performance:
   pauses:
+    # 句内停顿在整句合成后按标点插入，模型保留完整句子的语调。
+    # 层级：逗号 < 冒号 < 分号 < 句号 < 问号 < 省略号。
     style: natural
-    comma_ms: 160
-    semicolon_ms: 240
-    period_ms: 380
-    question_ms: 440
-    ellipsis_ms: 650
-    paragraph_extra_ms: 200
-    speaker_change_ms: 500
-    section_ms: 1200
-    jitter: 0.12
-    max_ms: 1600
+    comma_ms: 260
+    colon_ms: 330
+    semicolon_ms: 400
+    period_ms: 530
+    question_ms: 580
+    ellipsis_ms: 750
+    paragraph_extra_ms: 150
+    speaker_change_ms: 450
+    section_ms: 800
+    jitter: 0.06
+    max_ms: 1200
     max_beat_chars: 40
 pid_file: /tmp/tts_service.pid
 tts_providers:
@@ -96,7 +99,7 @@ tts_providers:
   api_mode: openai
   num_steps: 16
   ref_audio_max_duration_s: 10.0
-  base_url: http://192.168.0.102:8000
+  base_url: http://192.168.2.102:8000
   model_id: Qwen3-TTS-12Hz-1.7B-Base-8bit
   voice_id: ''
   emotion: ''
@@ -135,7 +138,7 @@ tts_providers:
   api_mode: openai
   num_steps: 16
   ref_audio_max_duration_s: 10.0
-  base_url: http://192.168.0.102:8002
+  base_url: http://192.168.2.102:8002
   model_id: k2-fsa/OmniVoice
   voice_id: ''
   emotion: ''

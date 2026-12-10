@@ -14,7 +14,11 @@ import numpy as np
 import soundfile as sf
 
 from tts_service.config import Config
-from tts_service.engines.yovoice_remote import YovoiceRemoteEngine
+from tts_service.engines.yovoice_remote import (
+    YovoiceRemoteEngine,
+    _reference_upload_bytes,
+    _smooth_reference_pauses,
+)
 from tts_service.sample_manager import SampleManager
 
 
@@ -103,6 +107,8 @@ class YovoiceEngineTests(unittest.TestCase):
         self.assertEqual(payload["text"], "第一句。")
         self.assertEqual(payload["modelId"], "index-2.5-q8")
         self.assertEqual(payload["voiceId"], "voice-123")
+        # 参考音频的转写稿随请求发送，帮助模型对齐音色与韵律。
+        self.assertEqual(payload["referenceText"], "这是参考文本。")
         self.assertEqual(result.output_format, "wav")
 
     def test_authorization_header_is_sent(self):
@@ -142,6 +148,61 @@ class YovoiceEngineTests(unittest.TestCase):
 
         payload = json.loads(router.by_path("/v1/generate")[0].data.decode())
         self.assertEqual(payload["voiceId"], "nested-42")
+
+
+def _tone(seconds: float, sample_rate: int = 24000, amplitude: float = 0.3) -> np.ndarray:
+    timeline = np.arange(int(seconds * sample_rate), dtype=np.float32) / sample_rate
+    return amplitude * np.sin(2 * np.pi * 220 * timeline).astype(np.float32)
+
+
+class ReferenceSmoothingTests(unittest.TestCase):
+    def test_long_internal_silence_is_shortened(self):
+        sr = 24000
+        gap = int(0.30 * sr)
+        audio = np.concatenate([_tone(0.30), np.zeros(gap, dtype=np.float32), _tone(0.30)])
+        smoothed = _smooth_reference_pauses(audio, sr)
+        removed = len(audio) - len(smoothed)
+        self.assertGreater(removed, int(0.20 * sr))
+        self.assertLess(removed, int(0.27 * sr))
+
+    def test_short_breath_is_kept(self):
+        sr = 24000
+        audio = np.concatenate([
+            _tone(0.30),
+            np.zeros(int(0.06 * sr), dtype=np.float32),
+            _tone(0.30),
+        ])
+        smoothed = _smooth_reference_pauses(audio, sr)
+        self.assertEqual(len(smoothed), len(audio))
+
+    def test_stereo_channels_are_preserved(self):
+        sr = 24000
+        mono = np.concatenate([
+            _tone(0.20),
+            np.zeros(int(0.25 * sr), dtype=np.float32),
+            _tone(0.20),
+        ])
+        stereo = np.stack([mono, mono * 0.5], axis=1)
+        smoothed = _smooth_reference_pauses(stereo, sr)
+        self.assertEqual(smoothed.ndim, 2)
+        self.assertEqual(smoothed.shape[1], 2)
+        self.assertLess(len(smoothed), len(stereo))
+
+    def test_upload_bytes_contain_the_smoothed_clip(self):
+        directory = Path(tempfile.mkdtemp())
+        path = directory / "voice.wav"
+        sr = 24000
+        audio = np.concatenate([
+            _tone(0.30),
+            np.zeros(int(0.30 * sr), dtype=np.float32),
+            _tone(0.30),
+        ])
+        sf.write(path, audio, sr, subtype="PCM_16")
+        payload = _reference_upload_bytes(path)
+        with sf.SoundFile(io.BytesIO(payload)) as handle:
+            uploaded = handle.read(dtype="float32", always_2d=True)
+        self.assertLess(len(uploaded), len(audio))
+        self.assertGreater(len(uploaded), int(0.40 * sr))
 
 
 if __name__ == "__main__":

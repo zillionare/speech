@@ -148,7 +148,7 @@ class AppConfigUpdateRequest(BaseModel):
 class TTSProviderProfileRequest(BaseModel):
     id: Optional[str] = None
     name: str = Field(..., min_length=1, max_length=80)
-    provider: Literal["qwen", "minimax", "local", "omnivoice", "yovoice"] = "qwen"
+    provider: Literal["qwen", "minimax", "local", "omnivoice", "yovoice", "fish"] = "qwen"
     api_mode: Literal["native", "openai", "local"] = "openai"
     base_url: str = ""
     api_key: Optional[str] = None
@@ -179,6 +179,8 @@ class PodcastSegment(BaseModel):
     speaker: str = ""
     tone: str = ""
     speed_modifier: str = ""
+    # 角色 / 演绎里的语速倍数（1.0 = 原速），直接传给支持 speed 的引擎。
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
     audio_filename: Optional[str] = None
     duration_seconds: float = 0.0
     generation_seconds: float = 0.0
@@ -221,6 +223,7 @@ class UpdateSegmentRequest(BaseModel):
     speaker: Optional[str] = None
     tone: Optional[str] = None
     speed_modifier: Optional[str] = None
+    speed: Optional[float] = Field(default=None, ge=0.5, le=2.0)
     pre_pause: Optional[float] = None
     post_pause: Optional[float] = None
     bgm_filename: Optional[str] = None

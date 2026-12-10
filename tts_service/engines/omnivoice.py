@@ -40,7 +40,7 @@ class OmniVoiceRemoteEngine(BaseEngine):
         self.config = config
         self.sample_manager = sample_manager
         self.base_url = getattr(
-            config.model, "omnivoice_base_url", "http://192.168.0.102:8002"
+            config.model, "omnivoice_base_url", "http://192.168.2.102:8002"
         ).rstrip("/")
 
     def ensure_voice_cache_ready(self, speaker: str) -> VoiceSample:

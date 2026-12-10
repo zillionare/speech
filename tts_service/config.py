@@ -31,7 +31,7 @@ class ModelConfig(BaseModel):
     use_semantic: bool = True
     use_coreml_semantic: bool = False
     use_remote_qwen: bool = True
-    qwen_base_url: str = "http://192.168.0.102:8000"
+    qwen_base_url: str = "http://192.168.2.102:8000"
     qwen_api_key: str = ""
     qwen_model_id: str = "Qwen3-TTS-12Hz-1.7B-Base-8bit"
     minimax_api_mode: str = "native"
@@ -43,12 +43,22 @@ class ModelConfig(BaseModel):
     minimax_speed: float = 1.0
     minimax_volume: float = 1.0
     minimax_pitch: int = 0
-    omnivoice_base_url: str = "http://192.168.0.102:8002"
+    omnivoice_base_url: str = "http://192.168.2.102:8002"
     omnivoice_model_id: str = "k2-fsa/OmniVoice"
     omnivoice_api_key: str = ""
-    yovoice_base_url: str = "http://192.168.0.102:8080"
+    yovoice_base_url: str = "http://192.168.2.102:8080"
     yovoice_api_token: str = ""
     yovoice_model_id: str = "index-2.5-q8"
+    # Fish Audio Drama 3：跑在 omlx 的 OpenAI 兼容 /v1/audio/speech 上。
+    # 模型名以 GET /v1/models 为准（mlx 社区量化版带 -4bit 后缀）。
+    fish_base_url: str = "http://192.168.2.102:8000"
+    fish_api_key: str = ""
+    fish_model_id: str = "fish-audio-drama-3-4bit"
+    # 留空则让模型自己判断语种；中文场景固定 chinese 更稳。
+    fish_language: str = "chinese"
+    fish_temperature: float = 0.7
+    fish_top_p: float = 0.7
+    fish_top_k: int = 30
     max_segment_chars: int = 200
     stereo: bool = True
     spatial_jitter: bool = True
@@ -257,6 +267,15 @@ class Config(BaseModel):
                 api_key=self.model.yovoice_api_token,
                 model_id=self.model.yovoice_model_id,
             ),
+            TTSProviderProfile(
+                id="fish",
+                name="Fish Drama 3",
+                provider="fish",
+                api_mode="openai",
+                base_url=self.model.fish_base_url,
+                api_key=self.model.fish_api_key,
+                model_id=self.model.fish_model_id,
+            ),
         ]
         if not self.tts_providers:
             self.tts_providers = list(defaults)
@@ -314,6 +333,11 @@ class Config(BaseModel):
             self.model.yovoice_base_url = profile.base_url
             self.model.yovoice_api_token = profile.api_key
             self.model.yovoice_model_id = profile.model_id
+        elif profile.provider == "fish":
+            self.model.use_remote_qwen = True
+            self.model.fish_base_url = profile.base_url
+            self.model.fish_api_key = profile.api_key
+            self.model.fish_model_id = profile.model_id
         elif profile.provider == "local":
             self.model.use_remote_qwen = False
         else:
@@ -346,6 +370,10 @@ class Config(BaseModel):
             profile.base_url = self.model.yovoice_base_url
             profile.api_key = self.model.yovoice_api_token
             profile.model_id = self.model.yovoice_model_id
+        elif profile.provider == "fish":
+            profile.base_url = self.model.fish_base_url
+            profile.api_key = self.model.fish_api_key
+            profile.model_id = self.model.fish_model_id
 
     @classmethod
     def from_yaml(cls, path: str) -> "Config":
@@ -414,10 +442,11 @@ def load_config(config_path: Optional[str] = None, **overrides: Any) -> Config:
                     "minimax_api_key",
                     "omnivoice_api_key",
                     "yovoice_api_token",
+                    "fish_api_key",
                 ):
                     api_key = secrets.get(key)
-                    if isinstance(api_key, str):
-                        setattr(config.model, key, api_key)
+                    if isinstance(api_key, (str, int)):
+                        setattr(config.model, key, str(api_key))
                 profile_secrets = secrets.get("tts_providers") or {}
                 if isinstance(profile_secrets, dict):
                     for profile in config.tts_providers:
@@ -435,6 +464,9 @@ def load_config(config_path: Optional[str] = None, **overrides: Any) -> Config:
     omnivoice_env_api_key = os.getenv("OMNIVOICE_API_KEY")
     if omnivoice_env_api_key:
         config.model.omnivoice_api_key = omnivoice_env_api_key
+    fish_env_api_key = os.getenv("FISH_API_KEY")
+    if fish_env_api_key:
+        config.model.fish_api_key = fish_env_api_key
     for profile in config.tts_providers:
         if profile.provider == "qwen" and config.model.qwen_api_key:
             profile.api_key = config.model.qwen_api_key
@@ -444,6 +476,8 @@ def load_config(config_path: Optional[str] = None, **overrides: Any) -> Config:
             profile.api_key = config.model.omnivoice_api_key
         elif profile.provider == "yovoice" and config.model.yovoice_api_token:
             profile.api_key = config.model.yovoice_api_token
+        elif profile.provider == "fish" and config.model.fish_api_key:
+            profile.api_key = config.model.fish_api_key
     if overrides:
         config.apply_overrides(overrides)
     config.ensure_tts_providers()

@@ -302,6 +302,10 @@ class BaseEngine(ABC):
     # this; everyone else gets a pitch-preserving ffmpeg time-stretch instead.
     supports_speed: bool = False
 
+    # Drama 3 这类模型自带长文本切分；工程侧再按句切分会让它把参考文本当成
+    # 上下文继续往下读（见 FishDramaRemoteEngine），因此关掉句级切分。
+    split_sentences_for_pauses: bool = True
+
     @property
     @abstractmethod
     def sample_rate(self) -> int:
@@ -1085,6 +1089,9 @@ def create_engine(config, sample_manager) -> BaseEngine:
     if provider == "yovoice":
         from .yovoice_remote import YovoiceRemoteEngine
         return YovoiceRemoteEngine(config, sample_manager)
+    if provider == "fish":
+        from .fish_drama import FishDramaRemoteEngine
+        return FishDramaRemoteEngine(config, sample_manager)
     if provider == "local":
         from .local_vibevoice import LocalVibeVoiceEngine
         return LocalVibeVoiceEngine(config, sample_manager)

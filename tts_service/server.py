@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import uuid
 import copy
 import subprocess
@@ -21,9 +22,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .audio_processing import normalize_wav_loudness
+from .audio_processing import (
+    compress_long_silences_file,
+    detect_long_silences_file,
+    normalize_wav_loudness,
+)
 from .config import TTSProviderProfile, load_config, save_config_to_yaml
-from .engines.base import generate_single_with_pauses
+from .engines.base import _normalize_speed, generate_single_with_pauses
 from .mixer import build_mix_plan, write_mix_wav
 from .pause_plan import plan_boundary_pauses
 from .models import (
@@ -112,6 +117,9 @@ def _resolve_engine(request_engine: str | None, config, sample_manager):
     if request_engine == "remote" and _configured_tts_provider(config) == "yovoice":
         from .engines.yovoice_remote import YovoiceRemoteEngine
         return YovoiceRemoteEngine(config, sample_manager)
+    if request_engine == "remote" and _configured_tts_provider(config) == "fish":
+        from .engines.fish_drama import FishDramaRemoteEngine
+        return FishDramaRemoteEngine(config, sample_manager)
     if request_engine == "remote" and not is_remote:
         from .engines.qwen_remote import QwenRemoteEngine
         return QwenRemoteEngine(config, sample_manager)
@@ -137,6 +145,7 @@ def _discard_live_audio(session: dict, start_index: int) -> None:
                 (session_dir / str(name)).unlink(missing_ok=True)
         segment.pop("overlays", None)
         segment["status"] = "pending"
+        (session.get("generation_failures") or {}).pop(index, None)
     (session_dir / "final.wav").unlink(missing_ok=True)
     # 编辑/重录后章节时间戳会失效，连同导出产物一起清掉。
     for stale in ("final.m4a", "chapters.json", "chapters.cue"):
@@ -442,6 +451,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     config = load_config(config_path)
     sample_manager = SampleManager(config.voices.expanded_base_dir, config.voices.default_voice)
     engine = create_engine(config, sample_manager)
+
+    def reload_engine() -> None:
+        """按当前 config 重建长驻引擎。
+
+        切换 / 保存 TTS provider 后必须重建，否则 /api/generate、
+        /v1/audio/speech 这些走长驻 engine 的接口仍用旧 provider。
+        """
+        nonlocal engine
+        engine = create_engine(config, sample_manager)
+
     static_dir = Path(__file__).resolve().parent / "static"
     # 新界面（搬来的 yovoice 工作台）构建产物；缺失时自动回落到旧界面。
     web_dist = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -584,7 +603,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             overrides["model"] = overrides.get("model", {})
             overrides["model"]["qwen_api_key"] = request.qwen_api_key
         if request.tts_provider is not None:
-            if request.tts_provider not in {"local", "qwen", "minimax", "omnivoice", "yovoice"}:
+            if request.tts_provider not in {"local", "qwen", "minimax", "omnivoice", "yovoice", "fish"}:
                 raise HTTPException(status_code=400, detail="Invalid TTS provider")
             overrides["model"] = overrides.get("model", {})
             overrides["model"]["tts_provider"] = request.tts_provider
@@ -725,6 +744,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             config.active_tts_provider = profile.id
         if config.active_tts_provider == profile.id:
             config.apply_tts_provider(profile.id)
+            reload_engine()
         if config_path:
             save_config_to_yaml(config, config_path)
         return _tts_profile_response(profile, config.active_tts_provider)
@@ -736,6 +756,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             profile = config.apply_tts_provider(provider_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        reload_engine()
         if config_path:
             save_config_to_yaml(config, config_path)
         return _tts_profile_response(profile, config.active_tts_provider)
@@ -1078,6 +1099,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 text=request.text,
                 speaker=request.speaker,
                 tone=request.tone,
+                speed=request.speed,
                 pre_pause=request.pre_pause,
                 post_pause=request.post_pause,
                 bgm_filename=request.bgm_filename,
@@ -1283,6 +1305,27 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 return sample_manager.resolve(voice_id)
         return None
 
+    def _live_character_settings(speaker: str) -> dict:
+        """角色自己的生成参数（语速等）：按角色名或绑定音色匹配。"""
+        target = (speaker or "").strip().lower()
+        if not target:
+            return {}
+        try:
+            characters = yovoice_backend.characters()
+        except NameError:
+            return {}
+        for character in characters:
+            settings = character.get("settings") or {}
+            name = str(character.get("name") or "").strip().lower()
+            voice_id = str(settings.get("voiceId") or "").strip().lower()
+            if target in {name, voice_id}:
+                return settings
+        return {}
+
+    def _live_speed(speaker: str) -> float:
+        """演播厅也沿用角色的语速设置，否则 0.75 的角色会被按 1.0 朗读。"""
+        return _normalize_speed(_live_character_settings(speaker).get("speed"))
+
     @app.post("/api/live/start")
     async def start_live_studio(request: Request) -> dict:
         """Start a live studio session from a tagged dialogue script.
@@ -1311,9 +1354,24 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             tagged = [{"speaker": None, "text": narration or text}]
             chapters = []
 
-        # 真人演播角色：优先用在新建时选的角色，缺省回退到配置的 live_speakers。
-        live_speakers = requested_live or list(getattr(config.voices, "live_speakers", []) or [])
+        # 真人演播角色：显式传了 live_speakers（哪怕空数组）就以它为准；
+        # 只有字段缺省时才回退到配置的 live_speakers。
+        if "live_speakers" in body:
+            live_speakers = requested_live
+        else:
+            live_speakers = list(getattr(config.voices, "live_speakers", []) or [])
         live_lower = {name.lower() for name in live_speakers}
+
+        # 新建时的人工音色绑定：{角色名(小写): 音色名}。绑定优先于角色库默认音色，
+        # 用于调试（例如 Aaron → aaron.exa，宽粉 → Elyn/Crisp）。
+        raw_bindings = body.get("voice_bindings")
+        voice_bindings: dict[str, str] = {}
+        if isinstance(raw_bindings, dict):
+            for key, value in raw_bindings.items():
+                name = str(key or "").strip()
+                voice_name = str(value or "").strip()
+                if name and voice_name:
+                    voice_bindings[name.lower()] = voice_name
 
         sample_manager.refresh()
         missing: list[str] = []
@@ -1331,7 +1389,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 source = "tts"
                 status = "pending"
                 if speaker:
-                    sample = _live_sample(speaker)
+                    bound = voice_bindings.get(speaker.lower())
+                    sample = (
+                        sample_manager.resolve(bound) if bound else _live_sample(speaker)
+                    )
                     if sample is not None:
                         resolved_voice = sample.speaker
                     else:
@@ -1350,6 +1411,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "resolved_voice": resolved_voice,
                 "source": source,
                 "status": status,
+                "speed": _live_speed(speaker or config.voices.default_voice)
+                if source == "tts" else 1.0,
             })
 
         asr_required = bool(getattr(config.asr, "enabled", False)) and any(
@@ -1382,6 +1445,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "dir": str(session_dir),
             "stop_requested": False,
             "prefetch_locks": {},
+            "voice_bindings": voice_bindings,
         }
         # Persist metadata for sidebar history
         import json as _json
@@ -1394,6 +1458,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "chapters": chapters,
                 "segment_count": len(segs),
                 "first_text": segs[0]["text"][:50] if segs else "",
+                "voice_bindings": voice_bindings,
             }, ensure_ascii=False),
             encoding="utf-8",
         )
@@ -1404,9 +1469,169 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "chapters": chapters,
             "live_speakers": sorted(live_speakers),
             "missing_voices": missing,
+            "voice_bindings": voice_bindings,
             "asr_required": asr_required,
             "asr": _asr_status(),
         }
+
+    def _save_live_meta(session: dict) -> None:
+        """把内存里的段状态写回 meta.json，刷新页面后不丢“已生成”。"""
+        meta_path = Path(session["dir"]) / "meta.json"
+        if not meta_path.exists():
+            return
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["segments"] = session["segments"]
+            meta["chapters"] = session.get("chapters", [])
+            if session.get("voice_bindings") is not None:
+                meta["voice_bindings"] = session["voice_bindings"]
+            meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False), encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _live_segment_wav(session: dict, index: int) -> Path:
+        return Path(session["dir"]) / f"seg_{index:04d}.wav"
+
+    def _live_next_tts_index(session: dict) -> int | None:
+        """找下一个还没做好的 AI 段；没有就返回 None。
+
+        以文件是否存在为准：重录/改词把文件删掉后会被重新排到队里。
+        缺音色或已经失败（status=error）的段跳过，避免反复撞同一个错误。
+        """
+        for index, segment in enumerate(session.get("segments", [])):
+            if segment.get("source") != "tts":
+                continue
+            if not (segment.get("resolved_voice") or "").strip():
+                continue
+            if segment.get("status") in ("missing", "error"):
+                continue
+            if _live_segment_wav(session, index).exists():
+                continue
+            return index
+        return None
+
+    async def _live_generation_worker(session: dict) -> None:
+        """后台顺序生成所有还没做好的 AI 段。
+
+        与前台播放完全解耦：不看驱动演到哪一段、不等真人录音，只要队列里
+        还有未生成的段就一段接一段做；失败记录到 generation_failures 里继续
+        做后面的段，前台需要这一段时会拿到“失败”而不是无限等待。
+        """
+        engine = _resolve_engine(
+            session.get("engine_name"), config, sample_manager,
+        )
+        loop = asyncio.get_event_loop()
+        while True:
+            index = _live_next_tts_index(session)
+            if index is None:
+                return
+            segment = session["segments"][index]
+            text = segment.get("text", "")
+            voice = segment["resolved_voice"]
+            speed = float(segment.get("speed") or 1.0)
+            wav_path = _live_segment_wav(session, index)
+            # 上一轮的错误不再拦着这一轮：重试期间前台不应再看到旧失败。
+            (session.setdefault("generation_failures", {})).pop(index, None)
+            events = session.setdefault("generation_events", {})
+            event = events.setdefault(index, asyncio.Event())
+            event.clear()
+            lock = session.setdefault("prefetch_locks", {}).setdefault(index, asyncio.Lock())
+            async with lock:
+                try:
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: generate_single_with_pauses(
+                            engine,
+                            text=text,
+                            voice=voice,
+                            output_format="wav",
+                            pause_settings=config.performance.pauses,
+                            speed=speed,
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Live background TTS failed for segment %s: %s", index, exc,
+                    )
+                    session.setdefault("generation_failures", {})[index] = str(exc)
+                    segment["status"] = "error"
+                    _save_live_meta(session)
+                    event.set()
+                    continue
+
+                # 生成期间文本被改掉：这份结果作废，下一轮按新文本重来。
+                if (segment.get("text", "") != text
+                        or (segment.get("resolved_voice") or "").strip() != voice):
+                    event.set()
+                    continue
+
+                # 先写临时文件、归一化后再原子改名：前台以“文件存在”为准，
+                # 不能让它读到写了一半的 WAV。
+                partial_path = wav_path.with_name(f".seg_{index:04d}.partial.wav")
+                try:
+                    partial_path.write_bytes(result.audio_bytes)
+                    await loop.run_in_executor(
+                        None, normalize_wav_loudness, partial_path,
+                    )
+                    # 先把内存状态写好再改名：前台一旦看见文件就已经是“已生成”。
+                    segment["audio_filename"] = f"seg_{index:04d}.wav"
+                    segment["loudness_normalized"] = True
+                    segment["status"] = "generated"
+                    partial_path.replace(wav_path)
+                    # 只做检测：长静音是否压缩由用户在界面上确认。
+                    segment["long_pauses"] = await loop.run_in_executor(
+                        None, detect_long_silences_file, wav_path,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    partial_path.unlink(missing_ok=True)
+                    logger.warning(
+                        "Live background TTS post-process failed for segment %s: %s",
+                        index, exc,
+                    )
+                    session.setdefault("generation_failures", {})[index] = str(exc)
+                    segment["status"] = "error"
+                    _save_live_meta(session)
+                    event.set()
+                    continue
+
+            (session.get("generation_failures") or {}).pop(index, None)
+            _save_live_meta(session)
+            event.set()
+
+            sender = session.get("_driver_send")
+            if sender is not None:
+                # 只更新该行的“已生成/可试听”，不打断正在进行的录音提示。
+                await sender({
+                    "type": "segment_prefetched",
+                    "index": index,
+                    "source": "tts",
+                    "audio_url": (
+                        f"/api/live/{session['session_id']}/audio/seg_{index:04d}.wav"
+                        f"?v={wav_path.stat().st_mtime_ns}"
+                    ),
+                    "long_pauses": segment.get("long_pauses") or [],
+                })
+
+    def ensure_live_generation(
+        session: dict, engine_name: str | None = None,
+    ) -> None:
+        """启动这台会话的后台生成任务（每会话只保留一个，可重复调用）。"""
+        if engine_name:
+            session["engine_name"] = engine_name
+        existing = session.get("generation_task")
+        if existing is not None and not existing.done():
+            return
+        if _live_next_tts_index(session) is None:
+            return
+        session["generation_task"] = asyncio.create_task(
+            _live_generation_worker(session),
+        )
 
     @app.websocket("/ws/live/{session_id}")
     async def ws_live_studio(ws: WebSocket, session_id: str) -> None:
@@ -1438,6 +1663,23 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             return
         await ws.accept()
 
+        # 新连接总是解除“已停止”：停止后点“重录”/重新开始时驱动才不会被
+        # 残留的 stop_requested 立刻打断。
+        session["stop_requested"] = False
+
+        # ?start_index=N：非演播状态下“重录这一段”从这里起重演。
+        # 只要显式带了参数（含 0）就说明是重录：丢掉这一段及之后的音频和导出物，
+        # 否则服务端还会拿着旧录音/旧合并在那儿，前台听到的仍是老声音。
+        rerecord = "start_index" in ws.query_params
+        try:
+            start_index = int(ws.query_params.get("start_index", "0"))
+        except (TypeError, ValueError):
+            start_index = 0
+        start_index = max(0, min(start_index, len(session.get("segments", [])) - 1))
+        if rerecord:
+            _discard_live_audio(session, start_index)
+            session["cursor"] = start_index
+
         # 预热 ASR：/api/live/start 只为新建会话触发预热，从磁盘恢复的旧会话
         # （例如服务重启后继续演播）会停在 idle，第一个真人段就会报“模型未就绪”。
         if config.asr.enabled and any(
@@ -1445,10 +1687,19 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ):
             live_registry.get_asr().start_warmup()
 
-        # Bind driver
-        if session.get("_driver_ws") is not None:
-            await ws.close(code=1008, reason="driver already connected")
-            return
+        # Bind driver：同一会话只跑一台驱动；但“重录/重启”这类显式请求会把
+        # 旧连接接管过来（旧连接可能还挂在那儿没关，不能因此把用户挡在外面）。
+        previous = session.get("_driver_ws")
+        if previous is not None and previous is not ws:
+            active_states = {"AI_SPEAKING", "RECORDING", "PAUSED", "GENERATING"}
+            already_driving = session.get("state") in active_states
+            if already_driving and not rerecord:
+                await ws.close(code=1008, reason="driver already connected")
+                return
+            try:
+                await previous.close(code=1000, reason="driver superseded")
+            except Exception:
+                pass
         session["_driver_ws"] = ws
         session["_driver_task"] = None
 
@@ -1463,6 +1714,39 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 await ws.send_bytes(data)
             except Exception:
                 pass
+
+        # 后台生成：从会话里第一个没做好的 AI 段开始顺序做完，真人录音时也不停；
+        # 每生成完一段会推 segment_prefetched，让该行立刻变成“已生成”。
+        session["_driver_send"] = send_json
+        ensure_live_generation(session)
+
+        async def wait_for_background_audio(index: int) -> tuple[bool, str]:
+            """播放路径只等待：后台把这一段做好，或明确报错。
+
+            返回 (是否就绪, 失败原因)；STOPPED 表示等待期间用户停止。
+            前台绝不自己合成，保证“后台顺序生成、前台只消费”的边界。
+            """
+            wav_path = _live_segment_wav(session, index)
+            ensure_live_generation(session)
+            events = session.setdefault("generation_events", {})
+            event = events.setdefault(index, asyncio.Event())
+            while True:
+                if wav_path.exists():
+                    return True, ""
+                if session.get("stop_requested"):
+                    return False, "STOPPED"
+                failure = (session.get("generation_failures") or {}).get(index)
+                if failure is not None:
+                    return False, failure
+                task = session.get("generation_task")
+                if task is None or task.done():
+                    # 队列意外退出（例如引擎进程崩溃）时重新拉起来继续等。
+                    ensure_live_generation(session)
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                event.clear()
 
         asr = live_registry.get_asr()
 
@@ -1509,6 +1793,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "generation": 0,
             "auto_done": False,
             "auto_done_index": -1,
+            # 最近一次“听见人声”/“ASR 有新字”的时刻与当前对齐率，
+            # 用于静音兜底收段。
+            "ratio": 0.0,
+            "last_voice_at": 0.0,
+            "last_asr_at": 0.0,
         }
         asr_queue: asyncio.Queue = asyncio.Queue()
         auto_done_event = asyncio.Event()
@@ -1580,12 +1869,40 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             overlay_state["pending_ai_finished"] = None
             return pending
 
+        async def adopt_transcript(index: int) -> Optional[str]:
+            """用 ASR 识别结果覆盖原稿（现场演绎强行通过）。
+
+            对齐率不达标时用户可能是有意改词/即兴发挥：以实际说出的内容为准，
+            把识别结果写回该段文本，并重算边界停顿。识别为空时不改动原文。
+            """
+            transcript = (record_state.get("transcript") or "").strip()
+            all_segs = session["segments"]
+            if not transcript or not (0 <= index < len(all_segs)):
+                return None
+            segment = all_segs[index]
+            if (segment.get("text") or "").strip() == transcript:
+                return transcript
+            segment["text"] = transcript
+            pauses = plan_boundary_pauses(
+                all_segs, config.performance.pauses, seed=session_id,
+            )
+            for item, pause_ms in zip(all_segs, pauses):
+                item["pause_before_ms"] = int(pause_ms)
+            _save_live_meta(session)
+            logger.info(
+                "Live segment %s adopted ASR transcript (ratio=%.2f)",
+                index, float(record_state.get("ratio") or 0.0),
+            )
+            return transcript
+
         async def run_driver():
             nonlocal asr_silence_ms
             segs = session["segments"]
-            idx = 0
+            idx = start_index
 
-            async def restart_from(target_index: int, from_index: int) -> None:
+            async def restart_from(
+                target_index: int, from_index: int, discard: bool = True,
+            ) -> None:
                 nonlocal asr_silence_ms
                 for discarded_index in range(target_index, len(segs)):
                     record_buffers.pop(discarded_index, None)
@@ -1595,12 +1912,22 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 record_state["transcript"] = ""
                 record_state["auto_done"] = False
                 record_state["auto_done_index"] = -1
+                record_state["ratio"] = 0.0
+                record_state["last_voice_at"] = 0.0
+                record_state["last_asr_at"] = 0.0
                 auto_done_event.clear()
-                _discard_live_audio(session, target_index)
+                if discard:
+                    _discard_live_audio(session, target_index)
+                    # 重演把这一段之后的音频都删了：后台队列会重新扫到并接着做。
+                    ensure_live_generation(session)
+                else:
+                    # 只重播（例如演播中重新生成某一条后从该段再放一遍）：保留音频。
+                    session["cursor"] = target_index
                 await send_json({
                     "type": "restart",
                     "to_index": target_index,
                     "from_index": from_index,
+                    "discard": discard,
                 })
 
             try:
@@ -1630,54 +1957,57 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         await asyncio.sleep(pause_ms / 1000.0)
 
                     if seg["source"] == "tts":
+                        # 播放与生成完全分开：这里只“等”后台队列把这一段做好。
+                        # 缺音色时后台不会排它，必须先把问题抛给用户，避免干等。
+                        if (seg.get("status") == "missing"
+                                or not (seg.get("resolved_voice") or "").strip()):
+                            session["state"] = "ERROR"
+                            await send_json({
+                                "type": "error",
+                                "message": (
+                                    f"第 {idx + 1} 段缺少可用音色："
+                                    f"{seg.get('speaker') or '—'}。请先在音色库补传后重新开始。"
+                                ),
+                            })
+                            await send_json({"type": "state", "state": "ERROR"})
+                            return
+
+                        wav_path = _live_segment_wav(session, idx)
+                        if not wav_path.exists():
+                            # 还没做好：进入“生成中”并等后台，不做前台合成。
+                            session["state"] = "GENERATING"
+                            await send_json({"type": "state", "state": "GENERATING"})
+                            ready, failure = await wait_for_background_audio(idx)
+                            if failure == "STOPPED":
+                                break
+                            if not ready:
+                                seg["status"] = "error"
+                                session["state"] = "ERROR"
+                                await send_json({
+                                    "type": "error",
+                                    "message": (
+                                        f"第 {idx + 1} 段 TTS 生成失败：{failure}。"
+                                        "请检查引擎配置/声音后重新开始。"
+                                    ),
+                                })
+                                await send_json({"type": "state", "state": "ERROR"})
+                                return
+
+                        seg["audio_filename"] = f"seg_{idx:04d}.wav"
+                        if not seg.get("loudness_normalized"):
+                            loop = asyncio.get_event_loop()
+                            await loop.run_in_executor(
+                                None, normalize_wav_loudness, wav_path,
+                            )
+                            seg["loudness_normalized"] = True
+                        seg["status"] = "generated"
                         session["state"] = "AI_SPEAKING"
                         await send_json({"type": "state", "state": "AI_SPEAKING"})
-                        target_engine = _resolve_engine(session.get("engine_name"), config, sample_manager)
-                        wav_path = Path(session["dir"]) / f"seg_{idx:04d}.wav"
-
-                        # Use a per-segment lock so prefetch and runtime generation
-                        # don't race on the same WAV file.
-                        prefetch_locks = session.setdefault("prefetch_locks", {})
-                        lock = prefetch_locks.setdefault(idx, asyncio.Lock())
-                        async with lock:
-                            if not (seg.get("audio_filename") and wav_path.exists()):
-                                try:
-                                    loop = asyncio.get_event_loop()
-                                    result = await loop.run_in_executor(
-                                        None,
-                                        lambda: generate_single_with_pauses(
-                                            target_engine,
-                                            text=text,
-                                            voice=seg["resolved_voice"],
-                                            output_format="wav",
-                                            pause_settings=config.performance.pauses,
-                                        ),
-                                    )
-                                except Exception as exc:
-                                    # Configuration / engine failure: report and STOP.
-                                    # Do not silently skip - the user must fix the
-                                    # underlying issue (e.g. unreachable remote, bad
-                                    # voice, model load failure) before resuming.
-                                    seg["status"] = "error"
-                                    session["state"] = "ERROR"
-                                    await send_json({
-                                        "type": "error",
-                                        "message": f"第 {idx + 1} 段 TTS 生成失败：{exc}。请检查引擎配置/声音后重新开始。",
-                                    })
-                                    await send_json({"type": "state", "state": "ERROR"})
-                                    return
-
-                                wav_path.write_bytes(result.audio_bytes)
-                                seg["audio_filename"] = f"seg_{idx:04d}.wav"
-                            if not seg.get("loudness_normalized"):
-                                loop = asyncio.get_event_loop()
-                                await loop.run_in_executor(
-                                    None, normalize_wav_loudness, wav_path,
-                                )
-                                seg["loudness_normalized"] = True
-                            seg["status"] = "generated"
 
                         # Send audio frame: JSON header then binary WAV
+                        target_engine = _resolve_engine(
+                            session.get("engine_name"), config, sample_manager,
+                        )
                         audio_bytes = wav_path.read_bytes()
                         await send_json({"type": "audio", "index": idx,
                                          "sample_rate": target_engine.sample_rate})
@@ -1688,7 +2018,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                             f.get("type") == "ai_finished" and f.get("index") == idx
                         ))
                         if ai_result.get("type") == "restart_from":
-                            await restart_from(ai_result["index"], idx)
+                            await restart_from(
+                                ai_result["index"], idx,
+                                bool(ai_result.get("discard", True)),
+                            )
                             idx = ai_result["index"]
                             continue
                     else:
@@ -1709,6 +2042,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         record_state["transcript"] = ""
                         record_state["auto_done"] = False
                         record_state["auto_done_index"] = -1
+                        record_state["ratio"] = 0.0
+                        record_state["last_voice_at"] = 0.0
+                        record_state["last_asr_at"] = 0.0
                         auto_done_event.clear()
                         await send_json({"type": "state", "state": "RECORDING"})
                         await send_json({"type": "record_start", "index": idx,
@@ -1720,7 +2056,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                             f.get("type") == "record_done" and f.get("index") == idx
                         ))
                         if record_result.get("type") == "restart_from":
-                            await restart_from(record_result["index"], idx)
+                            await restart_from(
+                                record_result["index"], idx,
+                                bool(record_result.get("discard", True)),
+                            )
                             idx = record_result["index"]
                             continue
                         record_state["generation"] += 1
@@ -1741,14 +2080,26 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         else:
                             seg["status"] = "missing"
 
+                        # 现场演绎：对齐率不达标也允许强行通过，用 ASR 的识别结果
+                        # 回写原稿（提词/导出/后续重演都以用户实际说的为准）。
+                        if record_result.get("adopt_asr"):
+                            await adopt_transcript(idx)
+
                     audio_url = None
                     if seg.get("audio_filename"):
-                        audio_url = f"/api/live/{session_id}/audio/{seg['audio_filename']}"
+                        wav_path = Path(session["dir"]) / seg["audio_filename"]
+                        # 带版本号：同一段重录后 URL 会变，前台无需刷新就能播到新声音。
+                        version = wav_path.stat().st_mtime_ns if wav_path.exists() else 0
+                        audio_url = (
+                            f"/api/live/{session_id}/audio/{seg['audio_filename']}?v={version}"
+                        )
                     await send_json({
                         "type": "segment_done",
                         "index": idx,
                         "source": seg["source"],
                         "audio_url": audio_url,
+                        "text": seg["text"],
+                        "long_pauses": seg.get("long_pauses") or [],
                     })
                     idx += 1
 
@@ -1766,6 +2117,48 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             except Exception as exc:
                 session["state"] = "ERROR"
                 await send_json({"type": "error", "message": str(exc)})
+
+        # 自动收段：ASR 常漏掉句尾语气词或英文词，token 数会一直差一两个，
+        # 只按“token 数 ≥ 目标”会导致永远停在 9x%。说完 90% 后静音 0.9s
+        # 也算完成，避免演播卡住必须手动点结束；同时要求“结尾已经说到”，
+        # 否则长段落中间换气会被当成说完。
+        from .live.end_detector import (
+            should_auto_complete, tail_completion_ratio, tokenize_text,
+        )
+
+        async def auto_complete_if_ready(cur: int) -> bool:
+            if record_state["auto_done"]:
+                return False
+            if not (0 <= cur < len(session["segments"])):
+                return False
+            if record_state["ratio"] < 0.90:
+                return False
+            # 上一次“有人声或有新字”的时刻：麦克风电平没到阈值时，ASR 出字
+            # 同样说明用户还在说，不能把这段时间算成静音。
+            last_voice_at = max(
+                record_state["last_voice_at"], record_state["last_asr_at"],
+            )
+            if not last_voice_at:
+                return False
+            silence_ms = int((time.monotonic() - last_voice_at) * 1000)
+            target_text = session["segments"][cur]["text"]
+            target_tokens = tokenize_text(target_text)
+            asr_tokens = tokenize_text(record_state["transcript"])
+            if not should_auto_complete(
+                float(record_state["ratio"]), len(asr_tokens), len(target_tokens),
+                silence_ms,
+                tail_completion_ratio(record_state["transcript"], target_text),
+            ):
+                return False
+            record_state["auto_done"] = True
+            record_state["auto_done_index"] = cur
+            await send_json({
+                "type": "record_auto_done",
+                "index": cur,
+                "ratio": record_state["ratio"],
+            })
+            auto_done_event.set()
+            return True
 
         # Helper to await a matching JSON frame from the client, while
         # routing binary mic frames into record_buffers.
@@ -1800,8 +2193,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     receive_task.cancel()
                     auto_task.cancel()
                     await asyncio.gather(receive_task, auto_task, return_exceptions=True)
+                    cur = session.get("cursor", 0)
                     if config.asr.enabled and asr.is_ready and asr_buffer:
-                        cur = session.get("cursor", 0)
                         remainder = bytes(asr_buffer)
                         asr_buffer.clear()
                         padded = remainder + b"\x00" * (asr_chunk_bytes - len(remainder))
@@ -1810,6 +2203,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                             len(record_buffers.get(cur, b"")) // 32,
                         ))
                         asr_silence_ms = 0
+                    # 麦克风帧停了（用户说完松手/不再推流）时，ASR 也不会再有
+                    # 新结果，这里同样要能靠静音兜底收段，否则会卡在 9x%。
+                    if await auto_complete_if_ready(cur):
+                        return {"type": "record_done", "index": cur, "auto": True}
                     continue
                 timeout_task.cancel()
                 auto_task.cancel()
@@ -1827,6 +2224,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     cur = session.get("cursor", 0)
                     record_buffers.setdefault(cur, bytearray()).extend(msg["bytes"])
                     if config.asr.enabled and asr.is_ready:
+                        # 每个麦克风帧都记录“最后一次有人声”，用于静音兜底；
+                        # 不能只在 asr_buffer 非空时统计，否则分块后永远不更新。
+                        samples = np.frombuffer(msg["bytes"], dtype=np.int16)
+                        rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+                        if rms >= 400.0:
+                            record_state["last_voice_at"] = time.monotonic()
                         asr_buffer.extend(msg["bytes"])
                         while len(asr_buffer) >= asr_chunk_bytes:
                             chunk = bytes(asr_buffer[:asr_chunk_bytes])
@@ -1839,8 +2242,6 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         # the ASR can transcribe the final words and trigger
                         # auto-completion without waiting for manual record_done.
                         if asr_buffer:
-                            samples = np.frombuffer(msg["bytes"], dtype=np.int16)
-                            rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
                             if rms < 500:
                                 asr_silence_ms += len(msg["bytes"]) // 32
                             else:
@@ -1854,6 +2255,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                                     len(record_buffers.get(cur, b"")) // 32,
                                 ))
                                 asr_silence_ms = 0
+                        if await auto_complete_if_ready(cur):
+                            return {"type": "record_done", "index": cur, "auto": True}
                     if (
                         record_state["auto_done"]
                         and record_state["auto_done_index"] == cur
@@ -1895,7 +2298,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                                     target_index = paused_frame.get("index")
                                     if isinstance(target_index, int) and 0 <= target_index < len(session["segments"]):
                                         discard_overlay()
-                                        return {"type": "restart_from", "index": target_index}
+                                        return {
+                                            "type": "restart_from",
+                                            "index": target_index,
+                                            "discard": bool(paused_frame.get("discard", True)),
+                                        }
                             session["state"] = previous_state
                             await send_json({"type": "state", "state": previous_state})
                         continue
@@ -1905,7 +2312,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         target_index = frame.get("index")
                         if isinstance(target_index, int) and 0 <= target_index < len(session["segments"]):
                             discard_overlay()
-                            return {"type": "restart_from", "index": target_index}
+                            return {
+                                "type": "restart_from",
+                                "index": target_index,
+                                "discard": bool(frame.get("discard", True)),
+                            }
                         continue
                     # Optional: surface ASR partials to client
                     if frame.get("type") == "asr_partial":
@@ -1938,7 +2349,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
 
         async def asr_worker() -> None:
             """Transcribe queued chunks without blocking WebSocket receive."""
-            from .live.end_detector import compute_alignment_ratio, is_filler_text, tokenize_text
+            from .live.end_detector import (
+                compute_alignment_ratio, is_filler_text, tokenize_text,
+                should_auto_complete,
+            )
             while True:
                 cur, generation, chunk, audio_ms = await asr_queue.get()
                 try:
@@ -1965,6 +2379,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         record_state["transcript"] += " " + chunk_text
                     else:
                         record_state["transcript"] = chunk_text
+                    # ASR 出字说明用户仍在说话，静音兜底要从这一刻重新计时。
+                    record_state["last_asr_at"] = time.monotonic()
                     await send_json({
                         "type": "asr_partial",
                         "text": record_state["transcript"],
@@ -1973,18 +2389,23 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     ratio = compute_alignment_ratio(
                         record_state["transcript"], session["segments"][cur]["text"],
                     )
+                    record_state["ratio"] = ratio
                     await send_json({
                         "type": "alignment",
                         "ratio": ratio,
                     })
-                    # Require the speaker to have produced at least as many
-                    # tokens as the target, so that a single missing English
-                    # word doesn't trigger auto-completion prematurely.
-                    target_tokens = tokenize_text(session["segments"][cur]["text"])
+                    # Fast path: 全部 token 都说到且对齐 ≥85% 时立刻收段；
+                    # 漏掉句尾语气词/英文词的情况交给静音兜底（见
+                    # _wait_for 里的 auto_complete_if_ready）。
+                    # 长段落还要确认“结尾已经说到”，否则中途停顿会被误判成说完。
+                    target_text = session["segments"][cur]["text"]
+                    target_tokens = tokenize_text(target_text)
                     asr_tokens = tokenize_text(record_state["transcript"])
-                    if (ratio >= 0.85
-                            and len(asr_tokens) >= len(target_tokens)
-                            and not record_state["auto_done"]):
+                    if (not record_state["auto_done"]
+                            and should_auto_complete(
+                                ratio, len(asr_tokens), len(target_tokens), 0,
+                                tail_completion_ratio(record_state["transcript"], target_text),
+                            )):
                         record_state["auto_done"] = True
                         record_state["auto_done_index"] = cur
                         await send_json({
@@ -2007,12 +2428,17 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         try:
             await driver_task
         except WebSocketDisconnect:
-            session["stop_requested"] = True
+            # 被新连接接管时不能把“已停止”写回去，否则新驱动一启动就被打断。
+            if session.get("_driver_ws") is ws:
+                session["stop_requested"] = True
         finally:
             asr_progress_task.cancel()
             if asr_worker_task is not None:
                 asr_worker_task.cancel()
-            session["_driver_ws"] = None
+            # 只有当前驱动才有权清理；旧连接的收尾不能动新驱动的绑定。
+            if session.get("_driver_ws") is ws:
+                session["_driver_ws"] = None
+                session["_driver_send"] = None
 
     @app.get("/api/live/{session_id}/audio/{filename}")
     def get_live_studio_audio(
@@ -2046,6 +2472,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             target,
             media_type=media_type,
             filename=download_name if download else None,
+            # 重录会覆盖同名文件：必须让浏览器每次回来问一遍，不能直接吃缓存。
+            headers={"Cache-Control": "no-cache, must-revalidate"},
         )
 
     @app.post("/api/live/{session_id}/stop")
@@ -2106,6 +2534,15 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
 
         segs = meta.get("segments", [])
         chapters = meta.get("chapters", [])
+        # 新建时的人工音色绑定随会话持久化，重载后继续优先于角色库默认音色。
+        voice_bindings: dict[str, str] = {}
+        raw_bindings = meta.get("voice_bindings")
+        if isinstance(raw_bindings, dict):
+            for key, value in raw_bindings.items():
+                name = str(key or "").strip()
+                voice_name = str(value or "").strip()
+                if name and voice_name:
+                    voice_bindings[name.lower()] = voice_name
         # Keep in-memory session in sync so PATCH/WS can operate after a refresh
         session = live_studio_sessions.get(session_id)
         if session is None:
@@ -2120,8 +2557,38 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 "dir": str(session_dir),
                 "stop_requested": False,
                 "prefetch_locks": {},
+                "voice_bindings": voice_bindings,
             }
             live_studio_sessions[session_id] = session
+        else:
+            session["voice_bindings"] = voice_bindings
+            # 以磁盘 meta 为准，但必须**原地合并**：WS 驱动在 run_driver 里持有的是
+            # 同一个列表对象。直接换成新列表会让驱动继续读旧文本/旧状态，而 PATCH
+            # 和后台生成改的是新列表，两边各写各的（曾导致改了词却不生效、
+            # audio_filename 写丢、同一段被重复朗读）。
+            existing = session.get("segments") or []
+            by_index = {int(seg.get("index", 0)): seg for seg in existing}
+            merged: list[dict] = []
+            for disk_seg in segs:
+                index = int(disk_seg.get("index", 0))
+                live_seg = by_index.get(index)
+                if live_seg is None:
+                    merged.append(disk_seg)
+                    continue
+                live_seg.update(disk_seg)
+                # 磁盘上是“待播”但文件其实已经生成好的情况（旧版本留下的），
+                # 以文件为准把段状态补回来。
+                filename = live_seg.get("audio_filename") or f"seg_{index:04d}.wav"
+                if (session_dir / filename).exists():
+                    live_seg["audio_filename"] = filename
+                    if live_seg.get("status") in (None, "", "pending"):
+                        live_seg["status"] = (
+                            "recorded" if live_seg.get("source") == "live" else "generated"
+                        )
+                merged.append(live_seg)
+            existing[:] = merged
+            session["segments"] = existing
+            session["chapters"] = chapters
 
         # 已导出过的旧会话不加停顿，避免时间戳与 final.wav 不一致。
         if not (session_dir / "final.wav").exists():
@@ -2135,10 +2602,15 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             if seg.get("source", "tts") != "tts":
                 continue
             speaker = (seg.get("speaker") or "").strip()
+            # 角色的语速可能在会话创建后被改过，每次装载都按当前角色设置刷新。
+            seg["speed"] = _live_speed(speaker or config.voices.default_voice)
             if not speaker:
                 seg["resolved_voice"] = config.voices.default_voice
                 continue
-            sample = _live_sample(speaker)
+            bound = voice_bindings.get(speaker.lower())
+            sample = (
+                sample_manager.resolve(bound) if bound else _live_sample(speaker)
+            )
             if sample is not None:
                 seg["resolved_voice"] = sample.speaker
                 # 角色/音色是后补的：把之前标记的 missing 恢复成待生成。
@@ -2165,7 +2637,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 status = "recorded" if source == "live" else "generated"
             elif source == "tts" and (seg.get("speaker") or "").strip().lower() in missing_lower:
                 status = "missing"
-            audio_url = f"/api/live/{session_id}/audio/{filename}" if has_audio else None
+            audio_url = (
+                f"/api/live/{session_id}/audio/{filename}?v={path.stat().st_mtime_ns}"
+                if has_audio else None
+            )
             response_segments.append({
                 "index": idx,
                 "text": seg.get("text", ""),
@@ -2190,6 +2665,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "chapters": _live_chapter_timings(session_dir, segs, chapters),
             "total_seconds": round(total_duration, 3),
             "missing_voices": missing,
+            "voice_bindings": voice_bindings,
             "has_final": has_final,
             "final_audio_url": f"/api/live/{session_id}/audio/final.wav?download=true" if has_final else None,
             "m4a_audio_url": (
@@ -2278,44 +2754,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
 
         body = await request.json()
         engine_name = body.get("engine")
-        target_engine = _resolve_engine(engine_name, config, sample_manager)
-
-        async def _prefetch() -> None:
-            segs = session["segments"]
-            for seg in segs:
-                if seg.get("source") != "tts":
-                    continue
-                idx = seg.get("index", 0)
-                wav_path = Path(session["dir"]) / f"seg_{idx:04d}.wav"
-                prefetch_locks = session.setdefault("prefetch_locks", {})
-                lock = prefetch_locks.setdefault(idx, asyncio.Lock())
-                async with lock:
-                    if seg.get("audio_filename") and wav_path.exists():
-                        continue
-                    try:
-                        loop = asyncio.get_event_loop()
-                        result = await loop.run_in_executor(
-                            None,
-                            lambda: generate_single_with_pauses(
-                                target_engine,
-                                text=seg["text"],
-                                voice=seg["resolved_voice"],
-                                output_format="wav",
-                                pause_settings=config.performance.pauses,
-                            ),
-                        )
-                        wav_path.write_bytes(result.audio_bytes)
-                        loop = asyncio.get_event_loop()
-                        await loop.run_in_executor(
-                            None, normalize_wav_loudness, wav_path,
-                        )
-                        seg["audio_filename"] = f"seg_{idx:04d}.wav"
-                        seg["loudness_normalized"] = True
-                        seg["status"] = "generated"
-                    except Exception as exc:
-                        logger.warning("Prefetch failed for segment %s: %s", idx, exc)
-
-        asyncio.create_task(_prefetch())
+        # 后台队列每会话只有一个：把还没做好的 AI 段按顺序全部做完。
+        ensure_live_generation(session, engine_name=engine_name)
         return {"session_id": session_id, "prefetch": "started"}
 
     @app.delete("/api/live/{session_id}")
@@ -2328,8 +2768,13 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Invalid session path")
         if not session_dir.exists():
             raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+        removed = live_studio_sessions.pop(session_id, None)
+        if removed is not None:
+            task = removed.get("generation_task")
+            if task is not None and not task.done():
+                # 同步端点跑在线程池里：取消要回到任务所在的事件循环。
+                task.get_loop().call_soon_threadsafe(task.cancel)
         shutil.rmtree(session_dir, ignore_errors=True)
-        live_studio_sessions.pop(session_id, None)
         return {"session_id": session_id, "deleted": True}
 
     @app.patch("/api/live/{session_id}/segment/{index}")
@@ -2366,23 +2811,49 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             )
 
         segs = session["segments"]
-        if index < 0 or index >= len(segs):
+        position = next(
+            (pos for pos, item in enumerate(segs) if int(item.get("index", -1)) == index),
+            None,
+        )
+        if position is None or index < 0 or index >= len(segs):
             raise HTTPException(status_code=404, detail="SEGMENT_NOT_FOUND")
+        target = segs[position]
         body = await request.json()
         new_text = (body.get("text") or "").strip()
         if new_text:
+            old_text = (target.get("text") or "").strip()
+            expected = body.get("from")
+            # 乐观并发：客户端带上“它以为的当前文本”。对不上说明这一段在别处被改过，
+            # 直接拒绝，避免把一段的文字写到另一段上（整句重复的事故来源）。
+            if isinstance(expected, str) and expected.strip() != old_text:
+                raise HTTPException(
+                    status_code=409,
+                    detail="TEXT_CHANGED: 这一段刚刚被改过，请刷新后再修改",
+                )
+            # 兜底：长文本改成与相邻段完全相同，几乎一定是错位写回，直接拒绝。
+            if len(new_text) > 20 and old_text != new_text:
+                for offset in (-1, 1):
+                    neighbour = position + offset
+                    if not (0 <= neighbour < len(segs)):
+                        continue
+                    if (segs[neighbour].get("text") or "").strip() == new_text:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="DUPLICATE_OF_NEIGHBOR: 与相邻段文本完全相同，已拒绝写入",
+                        )
             # If an AI segment's text changed, invalidate any prefetched audio
             # so the driver regenerates it with the new text.
-            old_text = segs[index].get("text", "")
-            if old_text != new_text and segs[index].get("source") == "tts":
-                old_filename = segs[index].get("audio_filename")
+            if old_text != new_text and target.get("source") == "tts":
+                old_filename = target.get("audio_filename")
                 if old_filename:
                     old_path = Path(session["dir"]) / old_filename
                     old_path.unlink(missing_ok=True)
-                segs[index]["audio_filename"] = None
-                segs[index].pop("loudness_normalized", None)
-                segs[index]["status"] = "pending"
-            segs[index]["text"] = new_text
+                target["audio_filename"] = None
+                target.pop("loudness_normalized", None)
+                target["status"] = "pending"
+                # 改词后旧失败不再算数，否则下次演播会拿着旧错误直接中止。
+                (session.get("generation_failures") or {}).pop(index, None)
+            target["text"] = new_text
             # Text length/punctuation changed the beat that follows, so
             # re-plan every boundary pause for this session.
             pauses = plan_boundary_pauses(segs, config.performance.pauses, seed=session_id)
@@ -2398,7 +2869,150 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     meta_path.write_text(_json.dumps(meta, ensure_ascii=False), encoding="utf-8")
                 except Exception:
                     pass
-        return {"session_id": session_id, "index": index, "text": segs[index]["text"]}
+        return {"session_id": session_id, "index": index, "text": target["text"]}
+
+    @app.post("/api/live/{session_id}/segment/{index}/generate")
+    async def generate_live_segment(session_id: str, index: int, request: Request) -> dict:
+        """Regenerate exactly one AI segment, without touching the rest of the script.
+
+        演播厅里改完某一句后，音频会作废成「待播」；此时用户只想补这一条，
+        而不是整场重新生成。与后台生成队列共用同一把分段锁，避免抢同一段。
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        # 复用详情接口的装载逻辑：会把磁盘会话读进内存、补齐停顿、重解析音色。
+        get_live_session(session_id)
+        session = live_studio_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+        segs = session["segments"]
+        if index < 0 or index >= len(segs):
+            raise HTTPException(status_code=404, detail="SEGMENT_NOT_FOUND")
+
+        seg = segs[index]
+        if seg.get("source", "tts") != "tts":
+            raise HTTPException(status_code=400, detail="LIVE_SEGMENT_NOT_GENERATABLE")
+        text = (seg.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="EMPTY_SEGMENT")
+        voice = (seg.get("resolved_voice") or "").strip()
+        if not voice:
+            missing = (seg.get("speaker") or "").strip()
+            raise HTTPException(
+                status_code=400,
+                detail=f"MISSING_VOICE: {missing}" if missing else "MISSING_VOICE",
+            )
+
+        target_engine = _resolve_engine(body.get("engine"), config, sample_manager)
+        lock = session.setdefault("prefetch_locks", {}).setdefault(index, asyncio.Lock())
+        async with lock:
+            wav_path = _live_segment_wav(session, index)
+            partial_path = wav_path.with_name(f".seg_{index:04d}.partial.wav")
+            try:
+                loop = asyncio.get_event_loop()
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: generate_single_with_pauses(
+                        target_engine,
+                        text=text,
+                        voice=voice,
+                        output_format="wav",
+                        pause_settings=config.performance.pauses,
+                        speed=float(seg.get("speed") or 1.0),
+                    ),
+                )
+                partial_path.write_bytes(result.audio_bytes)
+                await loop.run_in_executor(None, normalize_wav_loudness, partial_path)
+                seg["long_pauses"] = await loop.run_in_executor(
+                    None, detect_long_silences_file, partial_path,
+                )
+                partial_path.replace(wav_path)
+            except Exception as exc:
+                partial_path.unlink(missing_ok=True)
+                logger.warning("Live segment %s generate failed: %s", index, exc)
+                raise HTTPException(
+                    status_code=500, detail=f"GENERATE_FAILED: {exc}",
+                ) from exc
+
+            seg["audio_filename"] = wav_path.name
+            seg["loudness_normalized"] = True
+            seg["status"] = "generated"
+            (session.get("generation_failures") or {}).pop(index, None)
+
+        meta_path = Path(session["dir"]) / "meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["segments"] = segs
+                meta_path.write_text(
+                    json.dumps(meta, ensure_ascii=False), encoding="utf-8",
+                )
+            except Exception:
+                logger.debug("无法写回会话元数据：%s", session_id, exc_info=True)
+
+        starts, total = _live_segment_timeline(Path(session["dir"]), segs)
+        # 带 mtime 版本号，避免浏览器继续播放同名旧文件。
+        version = wav_path.stat().st_mtime_ns if wav_path.exists() else 0
+        return {
+            "session_id": session_id,
+            "index": index,
+            "status": "generated",
+            "audio_filename": wav_path.name,
+            "audio_url": f"/api/live/{session_id}/audio/{wav_path.name}?v={version}",
+            "duration_seconds": round(_wav_duration_seconds(wav_path), 3),
+            "start_seconds": round(starts.get(index, 0.0), 3),
+            "total_seconds": round(total, 3),
+            "long_pauses": seg.get("long_pauses") or [],
+        }
+
+    @app.post("/api/live/{session_id}/segment/{index}/compress-pauses")
+    async def compress_live_segment_pauses(session_id: str, index: int) -> dict:
+        """压缩一句里过长的句内停顿（人工确认后才调用）。"""
+        get_live_session(session_id)
+        session = live_studio_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+        segs = session["segments"]
+        if index < 0 or index >= len(segs):
+            raise HTTPException(status_code=404, detail="SEGMENT_NOT_FOUND")
+        seg = segs[index]
+        if seg.get("source", "tts") != "tts":
+            raise HTTPException(status_code=400, detail="LIVE_SEGMENT_NOT_GENERATABLE")
+        wav_path = _live_segment_wav(session, index)
+        if not wav_path.exists():
+            raise HTTPException(status_code=409, detail="SEGMENT_NOT_GENERATED")
+
+        lock = session.setdefault("prefetch_locks", {}).setdefault(index, asyncio.Lock())
+        async with lock:
+            loop = asyncio.get_event_loop()
+            regions = await loop.run_in_executor(
+                None, compress_long_silences_file, wav_path,
+            )
+            seg["long_pauses"] = await loop.run_in_executor(
+                None, detect_long_silences_file, wav_path,
+            )
+            seg["pauses_compressed"] = True
+            seg["audio_filename"] = wav_path.name
+            seg["status"] = "generated"
+            _save_live_meta(session)
+
+        version = wav_path.stat().st_mtime_ns
+        return {
+            "session_id": session_id,
+            "index": index,
+            "audio_filename": wav_path.name,
+            "audio_url": f"/api/live/{session_id}/audio/{wav_path.name}?v={version}",
+            "duration_seconds": round(_wav_duration_seconds(wav_path), 3),
+            "removed_ms": sum(
+                max(0, region["duration_ms"] - 500) for region in regions
+            ),
+            "long_pauses": seg["long_pauses"],
+        }
 
     # ── Legacy Live Podcast routes (kept for compatibility) ────────────
 

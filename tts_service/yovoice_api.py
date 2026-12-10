@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse
 
 from . import yovoice_bridge as bridge
 from .config import Config
+from .engines.base import _normalize_speed, generate_single_with_pauses
 from .engines.yovoice_remote import YovoiceRemoteEngine
 from .models import PodcastProject
 from .music_manager import MusicManager
@@ -775,7 +776,14 @@ class YovoiceBackend:
             voice_id = None
         try:
             engine = self.engine_provider()
-            result = engine.generate_single(text=demo_text, voice=voice_id, output_format="wav")
+            result = generate_single_with_pauses(
+                engine,
+                text=demo_text,
+                voice=voice_id,
+                output_format="wav",
+                pause_settings=self.config.performance.pauses,
+                speed=_normalize_speed(settings.get("speed")),
+            )
             if self._cancel.is_set():
                 self._set_activity(
                     "cancelled", kind="generate", code=bridge.ACTIVITY_CANCELLED,

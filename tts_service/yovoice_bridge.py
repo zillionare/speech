@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import datetime
 from typing import Any, Iterable, Optional
@@ -122,6 +123,7 @@ def project_to_draft(
         settings = default_settings()
         settings["speaker"] = name
         settings["voiceId"] = name if name in known_voices else None
+        settings["speed"] = _as_speed(segment.speed)
         speakers.append({"id": sid, "sourceName": name, "settings": settings})
 
     cues: list[dict[str, Any]] = []
@@ -153,7 +155,7 @@ def project_to_draft(
                 "fileName": token,
                 "createdAt": project.updated_at or now_iso(),
                 "duration": duration,
-                "settings": {**default_settings(), "id": project.id, "title": project.title, "text": segment.text, "speaker": name},
+                "settings": {**default_settings(), "id": project.id, "title": project.title, "text": segment.text, "speaker": name, "speed": _as_speed(segment.speed)},
                 "segment": {
                     "cueId": cue_id(project.id, index),
                     "speakerId": sid,
@@ -217,6 +219,33 @@ def _speaker_voice(item: dict[str, Any]) -> str:
     return str(settings.get("voiceId") or "").strip() or (item.get("sourceName") or "").strip()
 
 
+def _as_speed(value: Any, fallback: float = 1.0) -> float:
+    """把界面传来的语速收敛到 0.5–2.0，非法值回落到原速。"""
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(speed):
+        return fallback
+    return max(0.5, min(speed, 2.0))
+
+
+def _cue_speed(
+    cue: dict[str, Any],
+    speaker_speeds: dict[Any, float],
+    default_speed: float,
+) -> float:
+    """单句语速：演绎快照 → 说话人 settings → 草稿默认，与界面取值顺序一致。"""
+    performance = cue.get("performance")
+    settings = performance.get("settings") if isinstance(performance, dict) else None
+    if isinstance(settings, dict) and settings.get("speed") is not None:
+        return _as_speed(settings.get("speed"))
+    speaker_speed = speaker_speeds.get(cue.get("speakerId"))
+    if speaker_speed is not None:
+        return speaker_speed
+    return default_speed
+
+
 def _cue_voice(cue: dict[str, Any], speakers: dict[Any, str], default_voice: str) -> str:
     """单句的音色：依次取演绎快照、说话人音色、草稿默认音色。"""
     performance = cue.get("performance")
@@ -232,10 +261,15 @@ def draft_to_project(draft: dict[str, Any], *, existing: Optional[PodcastProject
     # 界面把「选中的音色」放在草稿或说话人的 voiceId 上，这里统一落到段的 speaker。
     default_voice = str(draft.get("voiceId") or "").strip()
     speakers = {s.get("id"): _speaker_voice(s) for s in subtitles.get("speakers") or []}
+    speaker_speeds = {
+        s.get("id"): _as_speed((s.get("settings") or {}).get("speed"))
+        for s in subtitles.get("speakers") or []
+    }
+    default_speed = _as_speed(draft.get("speed"))
     cues = list(subtitles.get("cues") or [])
 
     if not cues:
-        segments = _text_to_segments(draft.get("text") or "", existing_segments, default_voice)
+        segments = _text_to_segments(draft.get("text") or "", existing_segments, default_voice, default_speed)
     else:
         cues.sort(key=lambda cue: (float(cue.get("start") or 0.0), str(cue.get("id") or "")))
         clips = _collect_clips(draft)
@@ -258,7 +292,8 @@ def draft_to_project(draft: dict[str, Any], *, existing: Optional[PodcastProject
             if carry is None and index < len(existing_segments):
                 carry = existing_segments[index]
             name = _cue_voice(cue, speakers, default_voice)
-            segments.append(_segment_fields(index, cue, name, filename, duration, carry))
+            speed = _cue_speed(cue, speaker_speeds, default_speed)
+            segments.append(_segment_fields(index, cue, name, filename, duration, carry, speed=speed))
 
     project_id = str(draft.get("id") or "")
     return {
@@ -285,6 +320,7 @@ def _segment_fields(
     filename: Optional[str],
     duration: float,
     carry: Optional[PodcastSegment],
+    speed: float = 1.0,
 ) -> dict[str, Any]:
     source = carry.source if carry else SegmentSource.TTS
     return {
@@ -293,6 +329,7 @@ def _segment_fields(
         "speaker": speaker,
         "tone": carry.tone if carry else "",
         "speed_modifier": carry.speed_modifier if carry else "",
+        "speed": _as_speed(speed),
         "audio_filename": filename,
         "duration_seconds": duration or (carry.duration_seconds if carry else 0.0),
         "generation_seconds": carry.generation_seconds if carry else 0.0,
@@ -308,7 +345,12 @@ def _segment_fields(
     }
 
 
-def _text_to_segments(text: str, existing_segments: list[PodcastSegment], default_voice: str = "") -> list[dict[str, Any]]:
+def _text_to_segments(
+    text: str,
+    existing_segments: list[PodcastSegment],
+    default_voice: str = "",
+    default_speed: float = 1.0,
+) -> list[dict[str, Any]]:
     tagged, is_tagged = _parse_tagged_dialogue(text)
     if is_tagged:
         entries = [(entry["speaker"], entry["text"]) for entry in tagged]
@@ -317,7 +359,10 @@ def _text_to_segments(text: str, existing_segments: list[PodcastSegment], defaul
     segments = []
     for index, (speaker, body) in enumerate(entries):
         carry = existing_segments[index] if index < len(existing_segments) else None
-        segments.append(_segment_fields(index, {"text": body}, speaker or default_voice, None, 0.0, carry))
+        segments.append(_segment_fields(
+            index, {"text": body}, speaker or default_voice, None, 0.0, carry,
+            speed=carry.speed if carry else default_speed,
+        ))
     return segments
 
 

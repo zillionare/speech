@@ -199,6 +199,38 @@ def _merge_live_audio(session: dict) -> Optional[str]:
     return output.name
 
 
+def _trim_pcm_silence(
+    pcm: bytes,
+    sample_rate: int = 16000,
+    threshold_db: float = -45.0,
+    keep_ms: int = 150,
+) -> bytes:
+    """裁掉录音首尾的静音（PCM16 单声道），保留一小段自然尾音。
+
+    演播收段要靠“说完之后的静音”来判定，但这段静音会跟着麦克风数据一起
+    录进成品。裁剪只影响成品与试听，不影响 ASR 与对齐——两者都已完成。
+    段与段之间的停顿由混音计划统一插入，不依赖录音里的空白。
+
+    全静音或解析失败时原样返回，避免把正常录音裁成空文件。
+    """
+    if not pcm:
+        return pcm
+    try:
+        import numpy as np
+
+        from .engines.base import _trim_silence_array
+
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        trimmed = _trim_silence_array(
+            audio.reshape(-1, 1), sample_rate, threshold_db=threshold_db, keep_ms=keep_ms,
+        )
+        if trimmed.size == 0 or trimmed.shape[0] == audio.shape[0]:
+            return pcm
+        return (np.clip(trimmed.reshape(-1), -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+    except Exception:  # noqa: BLE001 - 裁剪失败不应影响录音本身
+        return pcm
+
+
 def _wav_duration_seconds(path: Path) -> float:
     try:
         with wave.open(str(path), "rb") as source:
@@ -1859,6 +1891,8 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         asr_buffer = bytearray()
         asr_silence_ms = 0
         asr_chunk_bytes = max(32000, int(16000 * 2 * config.asr.chunk_seconds))
+        # 说话过程中的小块：1.5 秒就有一次识别结果，避免等到 4 秒块边界。
+        asr_live_chunk_bytes = max(16000, int(16000 * 2 * 1.5))
         record_state = {
             "transcript": "",
             "generation": 0,
@@ -2150,6 +2184,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         if pcm:
                             wav_path = Path(session["dir"]) / f"seg_{idx:04d}.wav"
                             from .live.wav_writer import write_wav
+                            # 收段判定依赖“说完之后的静音”，这段静音会跟着 PCM
+                            # 一起录进来。裁掉首尾静音，成品才不会在每段末尾
+                            # 拖一段空白（段间停顿由混音计划统一插入）。
+                            pcm = _trim_pcm_silence(pcm, sample_rate=16000)
                             write_wav(wav_path, pcm, sample_rate=16000, channels=1)
                             loop = asyncio.get_event_loop()
                             await loop.run_in_executor(
@@ -2312,9 +2350,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         if rms >= 400.0:
                             record_state["last_voice_at"] = time.monotonic()
                         asr_buffer.extend(msg["bytes"])
-                        while len(asr_buffer) >= asr_chunk_bytes:
-                            chunk = bytes(asr_buffer[:asr_chunk_bytes])
-                            del asr_buffer[:asr_chunk_bytes]
+                        # 分块大小决定“说到一半就有字”的延迟：4 秒一块意味着
+                        # 最多要等 4 秒才见到识别结果。说话时改用更小的块，
+                        # 静音时仍然整块 flush，兼顾延迟与请求数。
+                        while len(asr_buffer) >= asr_live_chunk_bytes:
+                            chunk = bytes(asr_buffer[:asr_live_chunk_bytes])
+                            del asr_buffer[:asr_live_chunk_bytes]
                             await asr_queue.put((
                                 cur, record_state["generation"], chunk,
                                 len(record_buffers.get(cur, b"")) // 32,
@@ -2327,12 +2368,13 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                                 asr_silence_ms += len(msg["bytes"]) // 32
                             else:
                                 asr_silence_ms = 0
-                            if asr_silence_ms >= 500:
+                            if asr_silence_ms >= 400:
                                 remainder = bytes(asr_buffer)
                                 asr_buffer.clear()
-                                padded = remainder + b"\x00" * (asr_chunk_bytes - len(remainder))
+                                # 静音 flush 不必补齐到整块：多发的零会让 ASR
+                                # 把静音当成语音开头，反而拖慢识别。
                                 await asr_queue.put((
-                                    cur, record_state["generation"], padded,
+                                    cur, record_state["generation"], remainder,
                                     len(record_buffers.get(cur, b"")) // 32,
                                 ))
                                 asr_silence_ms = 0

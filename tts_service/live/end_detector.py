@@ -121,8 +121,10 @@ def compute_alignment_ratio(asr_text: str, target_text: str) -> float:
 
 
 # 自动收段：说完 90% 且静下来接近 1 秒即可收，而不是等 token 数补齐。
+# 收段后录音尾部的静音会被裁掉（见 server._trim_pcm_silence），因此这里可以
+# 取较短的值：判定越快，真人说完到下一段开始之间的空档越小。
 AUTO_COMPLETE_MIN_RATIO = 0.90
-AUTO_COMPLETE_SILENCE_MS = 900
+AUTO_COMPLETE_SILENCE_MS = 600
 
 # 结尾覆盖率：长段落在中途停顿、或 ASR 多吐了几个词时，整体对齐率可能已经很高，
 # 但用户其实还没说完。必须确认“结尾那段话”已经说到了，才能收段。

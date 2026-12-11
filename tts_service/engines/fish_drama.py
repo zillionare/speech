@@ -64,6 +64,42 @@ def normalize_spoken_text(text: str) -> str:
     return _UPPER_COMPOUND_RE.sub(title, text)
 
 
+def _strip_overlap(ref_text: str, spoken: str) -> str:
+    """去掉 ``ref_text`` 里被本次台词覆盖的开头部分。
+
+    Drama 3 把 ``ref_text`` 当成「已经说过的上文」，会接着往下念。参考音频的
+    转写稿常常正好以本次要念的台词开头（例如参考稿就是主播的开场白），此时
+    模型会先念完整个参考稿，再把台词念一遍——实测 20 字的台词输出成 9.4 秒，
+    内容来自上一期节目。把重叠部分去掉后回到 3.0 秒。
+
+    只按标点对齐地去掉整句；去完若为空则原样返回（此时让模型自行处理）。
+    """
+    ref = (ref_text or "").strip()
+    text = (spoken or "").strip()
+    if not ref or not text:
+        return ref
+    # 去掉标点/空白后比较，避免「，」「。」与半角标点差异影响判断。
+    def norm(value: str) -> str:
+        return re.sub(r"[\s，,。.、；;：:！!？?…—\-—（）()《》【】\"'“”‘’]", "", value)
+
+    ref_norm = norm(ref)
+    text_norm = norm(text)
+    if not text_norm or not ref_norm.startswith(text_norm):
+        return ref
+
+    # 按句切开，逐句累计到覆盖台词为止。
+    sentences = [part for part in re.split(r"(?<=[。！？；…])", ref) if part.strip()]
+    consumed = 0
+    keep_from = len(sentences)
+    for index, sentence in enumerate(sentences):
+        consumed += len(norm(sentence))
+        if consumed >= len(text_norm):
+            keep_from = index + 1
+            break
+    remainder = "".join(sentences[keep_from:]).strip()
+    return remainder or ref
+
+
 class FishDramaRemoteEngine(OmniVoiceRemoteEngine):
     """mlx-community/fish-audio-drama-3 系列模型。"""
 
@@ -98,8 +134,10 @@ class FishDramaRemoteEngine(OmniVoiceRemoteEngine):
                 self.config.model, "fish_model_id", self.DEFAULT_MODEL,
             ),
             "input": normalize_spoken_text(text),
+            # ref_text 必须与参考音频对得上，但不能与本次台词重叠：
+            # Drama 3 会把它当成「已经说过的上文」继续念下去。
+            "ref_text": _strip_overlap(ref_text, text),
             "ref_audio": audio_b64,
-            "ref_text": ref_text,
             "response_format": "wav",
             # Drama 3 的推荐采样参数（见模型卡）。
             "temperature": float(getattr(self.config.model, "fish_temperature", 0.7)),

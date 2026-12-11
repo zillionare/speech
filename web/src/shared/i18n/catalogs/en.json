@@ -4165,5 +4165,14 @@
   },
   "@yovoice.live.finishWithAsr": {
     "defaultMessage": "Finish and use transcript"
+  },
+  "@yovoice.live.finishWithAsrHint": {
+    "defaultMessage": "Replace the script with what was recognized. Use this when you ad-libbed or the script differs a lot from what you said."
+  },
+  "@yovoice.live.finishKeepScript": {
+    "defaultMessage": "Finish (keep script)"
+  },
+  "@yovoice.live.finishKeepScriptHint": {
+    "defaultMessage": "Keep the take but leave the script unchanged. Use this when recognition was off or you just misspoke."
   }
 }

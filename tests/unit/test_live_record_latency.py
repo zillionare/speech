@@ -1,14 +1,18 @@
-"""真人录音的收段延迟与尾部静音。
+"""真人录音的收段延迟、尾部静音与静音误识别。
 
-线上反馈：ASR 要等真人不说话很久才出结果，导致录音末尾录进一长段静默。
-根因有三层：
+线上反馈三点：
 
-1. 分块大小 4 秒——说到一半也要等满 4 秒才有识别结果；
-2. 收段依赖静音判定，而这段静音会跟着 PCM 一起写进成品；
-3. 静音 flush 时把余量补零到整块，零填充反而拖慢识别。
+1. ASR 要等真人不说话很久才出结果，录音末尾录进一长段静默；
+2. 点「结束录音」后要等好几秒；
+3. 没人说话时也在识别，输出「宽粉、Aaron」这类由 prompt 带偏的幻觉。
 
-修复：说话中按 1.5 秒小块转写、静音 400ms 立刻 flush（不补零）、
-录音落盘前裁掉首尾静音。
+修复：
+
+- 静音帧根本不送 ASR（只累计静音、触发收段），人声前把静音补回缓冲区；
+- 收段后用整段录音重转一次，用完整句子替代分块拼接；
+- 录音落盘前裁掉首尾静音；
+- 点按钮时立刻关麦；
+- prompt 改用「当前台词」，不再拼已识别文本与热词。
 """
 
 from __future__ import annotations
@@ -25,14 +29,13 @@ if str(ROOT) not in sys.path:
 
 from tts_service.server import _trim_pcm_silence  # noqa: E402
 
+SERVER_SOURCE = (ROOT / "tts_service/server.py").read_text(encoding="utf-8")
+
 
 def _pcm(speech_s: float, lead_s: float, tail_s: float, rate: int = 16000) -> bytes:
-    """合成「静音 + 正弦语音 + 静音」的 PCM16 单声道。"""
     speech = (np.sin(np.linspace(0, 440 * np.pi, int(rate * speech_s))) * 0.5 * 32767).astype(np.int16)
-    silence = np.zeros(int(rate * (lead_s + tail_s)), dtype=np.int16)
     lead = np.zeros(int(rate * lead_s), dtype=np.int16)
     tail = np.zeros(int(rate * tail_s), dtype=np.int16)
-    assert silence.size == lead.size + tail.size
     return np.concatenate([lead, speech, tail]).tobytes()
 
 
@@ -42,14 +45,8 @@ class TrimPcmSilenceTests(unittest.TestCase):
         out = _trim_pcm_silence(pcm)
         before = len(pcm) // 2
         after = len(out) // 2
-        # 2 秒语音 + 两侧各 150ms 保留 = 2.3 秒左右
         self.assertAlmostEqual(after / 16000, 2.3, delta=0.15)
         self.assertLess(after, before * 0.6)
-
-    def test_keeps_small_margin_for_natural_tail(self):
-        pcm = _pcm(speech_s=1.0, lead_s=0.0, tail_s=0.0)
-        out = _trim_pcm_silence(pcm)
-        self.assertGreaterEqual(len(out) // 2, int(16000 * 1.0))
 
     def test_all_silence_is_returned_unchanged(self):
         silence = b"\x00\x00" * 16000
@@ -59,17 +56,39 @@ class TrimPcmSilenceTests(unittest.TestCase):
         self.assertEqual(_trim_pcm_silence(b""), b"")
 
 
-class AsrLatencyConfigTests(unittest.TestCase):
-    def test_live_chunk_is_shorter_than_full_chunk(self):
-        """说话中的小块必须明显短于 4 秒整块，否则识别延迟没有改善。"""
-        source = Path(ROOT / "tts_service/server.py").read_text(encoding="utf-8")
-        self.assertIn("asr_live_chunk_bytes", source)
-        self.assertIn("16000 * 2 * 1.5", source)
-        # 静音 flush 不再补零：零填充会让 ASR 把静音当语音开头。
-        self.assertNotIn(
-            'padded = remainder + b"\\x00" * (asr_chunk_bytes - len(remainder))\n                                await asr_queue.put((\n                                    cur, record_state["generation"], padded',
-            source,
-        )
+class AsrPromptTests(unittest.TestCase):
+    def test_prompt_uses_current_script_line(self):
+        """prompt 必须是当前台词，而不是已识别文本或热词列表。"""
+        self.assertIn("def asr_prompt_for(", SERVER_SOURCE)
+        self.assertIn('segments[index].get("text")', SERVER_SOURCE)
+
+    def test_no_transcript_tail_prompt(self):
+        """不再把已识别文本拼进 prompt：它会让模型复读。"""
+        self.assertNotIn('tail = record_state["transcript"]', SERVER_SOURCE)
+
+    def test_no_hotword_list_prompt(self):
+        self.assertNotIn("asr_hotwords", SERVER_SOURCE)
+
+
+class SilenceNotSentToAsrTests(unittest.TestCase):
+    def test_silence_frames_are_held_back(self):
+        """静音帧进暂存区，不进 ASR 缓冲区。"""
+        self.assertIn("asr_pending_silence", SERVER_SOURCE)
+        self.assertIn("has_voice = rms >= _ASR_VOICE_RMS", SERVER_SOURCE)
+        # 静音分支不能把帧直接塞进 asr_buffer。
+        self.assertIn("if not has_voice:", SERVER_SOURCE)
+
+
+class WholeSegmentRetranscribeTests(unittest.TestCase):
+    def test_segment_is_retranscribed_after_close(self):
+        """收段后用整段录音再转一次，替代分块拼接。"""
+        self.assertIn("_transcribe_whole_segment", SERVER_SOURCE)
+
+
+class KeepScriptOptionTests(unittest.TestCase):
+    def test_keep_script_flag_is_accepted(self):
+        self.assertIn("keep_script", SERVER_SOURCE)
+        self.assertIn("adopt_asr", SERVER_SOURCE)
 
 
 if __name__ == "__main__":

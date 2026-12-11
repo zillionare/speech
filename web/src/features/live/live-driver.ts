@@ -285,10 +285,21 @@ export class LiveDriver {
   }
 
   // 手动结束当前真人段（ASR 未启用或提前说完时使用）。
-  // adoptAsr=true：强行通过，并用 ASR 识别结果覆盖原稿（现场演绎）。
-  sendRecordDone(adoptAsr = false): void {
+  // adoptAsr=true：用 ASR 识别结果覆盖原稿（现场演绎）。
+  // keepScript=true：保留原稿，只收下录音。
+  sendRecordDone(adoptAsr = false, keepScript = false): void {
     if (this.currentIndex < 0) return;
-    this.send({ type: 'record_done', index: this.currentIndex, adopt_asr: adoptAsr });
+    this.send({
+      type: 'record_done',
+      index: this.currentIndex,
+      adopt_asr: adoptAsr,
+      keep_script: keepScript,
+    });
+  }
+
+  // 立刻关麦：用户点「结束录音」后不该再往服务端推流。
+  stopMicrophone(): void {
+    this.stopMic();
   }
 
   // ── 抢话（真重叠）──

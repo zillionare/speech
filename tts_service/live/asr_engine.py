@@ -480,7 +480,7 @@ class EmbeddedASR:
     async def transcribe_chunk(self, pcm_bytes: bytes, prompt: str = "") -> ASRResult:
         """Transcribe a chunk of 16kHz mono PCM audio (16-bit signed).
 
-        ``prompt`` 是此前已识别的文本或剧本热词，用来给分块转写补上下文。
+        ``prompt`` 是本次要念的台词，用来给独立分块转写补上下文。
         """
         if not pcm_bytes:
             return ASRResult(text="", audio_ms=0, confidence=0.0)

@@ -4165,5 +4165,14 @@
   },
   "@yovoice.live.finishWithAsr": {
     "defaultMessage": "按識別結果通過"
+  },
+  "@yovoice.live.finishWithAsrHint": {
+    "defaultMessage": "直接用識別結果覆寫原稿：適合你臨場改了詞、或原稿與你說法差很多的情況。"
+  },
+  "@yovoice.live.finishKeepScript": {
+    "defaultMessage": "通過（保留原文）"
+  },
+  "@yovoice.live.finishKeepScriptHint": {
+    "defaultMessage": "收下這段錄音，但原稿保持不變：識別不準或只是口誤時選這個。"
   }
 }

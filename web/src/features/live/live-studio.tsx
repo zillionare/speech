@@ -8,7 +8,7 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useTranslator } from '@astryxdesign/core/i18n';
-import { Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Undo2, Volume2, X } from 'lucide-react';
+import { Check, Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Undo2, Volume2, X } from 'lucide-react';
 import { AppDialog } from '../../shared/ui/app-dialog';
 import { Selector } from '../../shared/selector';
 import {
@@ -692,8 +692,12 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     };
   }, [handleInterruptEnd, handleInterruptStart]);
 
-  function handleFinishRecording(adoptAsr = false): void {
-    driverRef.current?.sendRecordDone(adoptAsr);
+  // keepScript=true：保留原稿，只收下这段录音（不改写文本）。
+  function handleFinishRecording(adoptAsr = false, keepScript = false): void {
+    // 立刻关麦：否则服务端在收段过程中还会继续收到帧，
+    // 用户听感上就是“点了按钮还要等好几秒”。
+    driverRef.current?.stopMicrophone();
+    driverRef.current?.sendRecordDone(adoptAsr, keepScript);
   }
 
   function playPreviewSegment(): void {
@@ -1041,8 +1045,20 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
           icon={<Mic />}
           label={t('@yovoice.live.finishWithAsr')}
           data-testid="live-finish-record-adopt"
+          tooltip={t('@yovoice.live.finishWithAsrHint')}
           isDisabled={!asrPartial.trim()}
           onClick={() => handleFinishRecording(true)}
+        />
+      ) : null}
+      {runState === 'RECORDING' ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<Check />}
+          label={t('@yovoice.live.finishKeepScript')}
+          data-testid="live-finish-record-keep"
+          tooltip={t('@yovoice.live.finishKeepScriptHint')}
+          onClick={() => handleFinishRecording(false, true)}
         />
       ) : null}
       <Button size="sm" icon={<Volume2 />} label={previewMode ? t('@yovoice.live.previewStop') : t('@yovoice.live.preview')} data-testid="live-preview" isDisabled={!previewMode && !previewable} onClick={handleTogglePreview} />

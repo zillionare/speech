@@ -66,6 +66,11 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# 麦克风电平阈值（PCM16 RMS）。低于 _ASR_VOICE_RMS 视为没人说话：
+# 这段音频不送 ASR，只用于累计静音、触发收段。留出足够的余量，
+# 让正常说话（哪怕是轻声）都能跨过门槛。
+_ASR_VOICE_RMS = 400.0
+
 
 def _voice_info(sample: VoiceSample, default_voice: str) -> VoiceInfo:
     return VoiceInfo(
@@ -1889,10 +1894,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         # Record buffers per segment index
         record_buffers: dict[int, bytearray] = {}
         asr_buffer = bytearray()
+        # 静音帧暂存：等人重新开口时补回缓冲区，保证句子连贯；不送 ASR。
+        asr_pending_silence = bytearray()
         asr_silence_ms = 0
         asr_chunk_bytes = max(32000, int(16000 * 2 * config.asr.chunk_seconds))
-        # 说话过程中的小块：1.5 秒就有一次识别结果，避免等到 4 秒块边界。
-        asr_live_chunk_bytes = max(16000, int(16000 * 2 * 1.5))
         record_state = {
             "transcript": "",
             "generation": 0,
@@ -1904,16 +1909,16 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "last_voice_at": 0.0,
             "last_asr_at": 0.0,
         }
-        # 分块转写没有上下文，人名极易被同音字替代（Aaron → 艾瑞）。
-        # 剧本里的角色名与绑定音色是最可靠的热词，放在 prompt 里喂给识别器。
-        asr_hotwords = "、".join(dict.fromkeys(
-            str(name).strip()
-            for name in (
-                [seg.get("speaker") for seg in session.get("segments") or []]
-                + list((session.get("voice_bindings") or {}).values())
-            )
-            if str(name or "").strip()
-        ))
+        # 分块转写彼此独立，模型看不到这一句应该是什么。把「当前这句台词」
+        # 作为 prompt 喂给它，实测是效果最好的一招：
+        #   「如果要我提炼，脑子里跳出来的就是四个字：祛魅与重构。」
+        #   无 prompt → 「…挑出来的…」；台词 prompt → 全对（含「跳出来」「祛魅」）。
+        # 注意不要再拼已识别文本或热词列表：两者都会让模型复读或跑偏。
+        def asr_prompt_for(index: int) -> str:
+            segments = session.get("segments") or []
+            if not (0 <= index < len(segments)):
+                return ""
+            return (segments[index].get("text") or "").strip()
         asr_queue: asyncio.Queue = asyncio.Queue()
         auto_done_event = asyncio.Event()
 
@@ -1928,6 +1933,30 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "pcm": bytearray(),
             "pending_ai_finished": None,
         }
+
+        async def _transcribe_whole_segment(pcm: bytes, index: int) -> str:
+            """用整段录音做一次最终转写。
+
+            分块转写会把一句话切碎（「脑子。」+「这里挑出来的」），拼起来就
+            丢字。收段后拿完整音频再转一次，配上当前台词作为 prompt，得到
+            接近人工校对质量的整句结果。失败或为空时返回空串，调用方保留
+            分块拼接的结果。
+            """
+            if not pcm or not asr.is_ready:
+                return ""
+            target = asr_prompt_for(index)
+            loop = asyncio.get_event_loop()
+            try:
+                result = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, asr.transcribe_chunk, pcm, target,
+                    ),
+                    timeout=min(30.0, float(config.asr.remote_timeout or 30.0)),
+                )
+            except Exception as exc:  # noqa: BLE001 - 重转失败不应影响本段
+                logger.warning("整段重转失败（segment %s）：%s", index, exc)
+                return ""
+            return (result.text or "").strip()
 
         async def start_overlay(frame: dict) -> None:
             if overlay_state["active"]:
@@ -2196,14 +2225,20 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                             seg["audio_filename"] = f"seg_{idx:04d}.wav"
                             seg["loudness_normalized"] = True
                             seg["status"] = "recorded"
+                            # 分块转写会把一句话切碎（「脑子。」+「这里挑出来的」）。
+                            # 收段后拿整段录音再转一次，用完整句子作为最终识别
+                            # 结果；失败或为空时保留分块拼接的结果。
+                            full_text = await _transcribe_whole_segment(pcm, idx)
+                            if full_text:
+                                record_state["transcript"] = full_text
                         else:
                             seg["status"] = "missing"
 
-                        # 现场演绎：对齐率不达标也允许强行通过，用 ASR 的识别结果
-                        # 回写原稿（提词/导出/后续重演都以用户实际说的为准）。
+                        # 现场演绎：对齐率不达标也允许强行通过。
+                        #   adopt_asr=True  → 用识别结果改写原稿
+                        #   keep_script=True → 保留原稿，只收下录音（默认路径）
                         if record_result.get("adopt_asr"):
                             await adopt_transcript(idx)
-
                     audio_url = None
                     if seg.get("audio_filename"):
                         wav_path = Path(session["dir"]) / seg["audio_filename"]
@@ -2343,41 +2378,54 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     cur = session.get("cursor", 0)
                     record_buffers.setdefault(cur, bytearray()).extend(msg["bytes"])
                     if config.asr.enabled and asr.is_ready:
-                        # 每个麦克风帧都记录“最后一次有人声”，用于静音兜底；
-                        # 不能只在 asr_buffer 非空时统计，否则分块后永远不更新。
                         samples = np.frombuffer(msg["bytes"], dtype=np.int16)
                         rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
-                        if rms >= 400.0:
+                        has_voice = rms >= _ASR_VOICE_RMS
+                        if has_voice:
                             record_state["last_voice_at"] = time.monotonic()
-                        asr_buffer.extend(msg["bytes"])
-                        # 分块大小决定“说到一半就有字”的延迟：4 秒一块意味着
-                        # 最多要等 4 秒才见到识别结果。说话时改用更小的块，
-                        # 静音时仍然整块 flush，兼顾延迟与请求数。
-                        while len(asr_buffer) >= asr_live_chunk_bytes:
-                            chunk = bytes(asr_buffer[:asr_live_chunk_bytes])
-                            del asr_buffer[:asr_live_chunk_bytes]
+
+                        # 静音帧不进 ASR：模型会把底噪幻听成台词，还会被 prompt
+                        # 里的角色名带偏，凭空吐出「宽粉、Aaron」。
+                        # 静音期间先把音频暂存，等真的有人声再一起补进缓冲区，
+                        # 这样句子前后不会断；暂存最多保留 1 秒。
+                        if not has_voice:
+                            asr_pending_silence.extend(msg["bytes"])
+                            if len(asr_pending_silence) > 32000:
+                                del asr_pending_silence[:-32000]
+                            asr_silence_ms += len(msg["bytes"]) // 32
+
+                        if has_voice:
+                            if asr_silence_ms:
+                                # 静音结束、重新开口：把刚过去的静音接上，
+                                # 保证这一块的句子连贯。
+                                asr_buffer.extend(asr_pending_silence)
+                                asr_pending_silence.clear()
+                                asr_silence_ms = 0
+                            asr_buffer.extend(msg["bytes"])
+
+                        # 分块不能太小：1.5 秒一块会把句子切碎，模型按碎片转写会
+                        # 丢字（「脑子里跳出来的」→「脑子。」+「这里挑出来的」）。
+                        # 4 秒块 + 当前台词 prompt 的识别质量明显更好。
+                        while len(asr_buffer) >= asr_chunk_bytes:
+                            chunk = bytes(asr_buffer[:asr_chunk_bytes])
+                            del asr_buffer[:asr_chunk_bytes]
                             await asr_queue.put((
                                 cur, record_state["generation"], chunk,
                                 len(record_buffers.get(cur, b"")) // 32,
                             ))
-                        # After a short silence, flush any trailing audio so
-                        # the ASR can transcribe the final words and trigger
-                        # auto-completion without waiting for manual record_done.
-                        if asr_buffer:
-                            if rms < 500:
-                                asr_silence_ms += len(msg["bytes"]) // 32
-                            else:
-                                asr_silence_ms = 0
-                            if asr_silence_ms >= 400:
-                                remainder = bytes(asr_buffer)
-                                asr_buffer.clear()
-                                # 静音 flush 不必补齐到整块：多发的零会让 ASR
-                                # 把静音当成语音开头，反而拖慢识别。
-                                await asr_queue.put((
-                                    cur, record_state["generation"], remainder,
-                                    len(record_buffers.get(cur, b"")) // 32,
-                                ))
-                                asr_silence_ms = 0
+
+                        # 说完后的静音达到阈值：把剩余音频立刻送识别，
+                        # 不用等下一个 4 秒块边界。
+                        if not has_voice and asr_silence_ms >= 400 and asr_buffer:
+                            remainder = bytes(asr_buffer)
+                            asr_buffer.clear()
+                            asr_pending_silence.clear()
+                            await asr_queue.put((
+                                cur, record_state["generation"], remainder,
+                                len(record_buffers.get(cur, b"")) // 32,
+                            ))
+                            asr_silence_ms = 0
+
                         if await auto_complete_if_ready(cur):
                             return {"type": "record_done", "index": cur, "auto": True}
                     if (
@@ -2491,10 +2539,10 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     active = samples[: int(loud[-1]) + 1].astype(np.float64)
                     if float(np.sqrt(np.mean(active ** 2))) < 150:
                         continue
-                    # 把已识别文本的尾部 + 剧本热词作为上下文：
-                    # 远程分块转写彼此独立，带上文能显著减少同音字。
-                    tail = record_state["transcript"][-80:]
-                    asr_prompt = " ".join(part for part in (asr_hotwords, tail) if part)
+                    # 分块转写彼此独立，模型看不到这一句应该是什么。把当前台词
+                    # 作为 prompt 喂给它，比「已识别文本」或「热词列表」都准：
+                    # 后两者会让模型复读或跑偏（实测出现整段重复与跳字）。
+                    asr_prompt = asr_prompt_for(cur)
                     result = await asr.transcribe_chunk(chunk, prompt=asr_prompt)
                     if generation != record_state["generation"] or not result.text:
                         continue

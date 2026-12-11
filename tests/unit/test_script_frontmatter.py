@@ -103,3 +103,51 @@ def test_cast_established_in_opening_keeps_one_off_speaker():
     )
     segments, _, _ = parse_script(text)
     assert [seg["speaker"] for seg in segments][-1] == "嘉宾"
+
+
+# ── frontmatter 的变体写法：title/date 绝不能变成说话人 ──────────────────
+
+_DIALOGUE = "宽粉：一。\nAaron：二。\n宽粉：三。\n"
+
+
+def _speakers(text: str) -> set[str]:
+    segments, _, _ = parse_script(text)
+    return {seg["speaker"] for seg in segments}
+
+
+def test_bom_before_frontmatter():
+    """编辑器保存的 UTF-8 BOM 不能让 frontmatter 漏过。"""
+    text = "﻿---\ntitle: \"2026年终复盘\"\ndate: 2026-12-10\n---\n" + _DIALOGUE
+    assert _speakers(text) == {"宽粉", "Aaron"}
+
+
+def test_blank_lines_before_frontmatter():
+    text = "\n\n---\ntitle: x\ndate: y\n---\n" + _DIALOGUE
+    assert _speakers(text) == {"宽粉", "Aaron"}
+
+
+def test_heading_before_frontmatter():
+    text = "# 2026年终复盘\n---\ntitle: x\ndate: y\n---\n" + _DIALOGUE
+    assert _speakers(text) == {"宽粉", "Aaron"}
+
+
+def test_frontmatter_closed_with_ellipsis():
+    text = "---\ntitle: x\ndate: y\n...\n" + _DIALOGUE
+    assert _speakers(text) == {"宽粉", "Aaron"}
+
+
+def test_frontmatter_missing_opening_fence():
+    """开头少了 `---` 的残缺 frontmatter 也要剥掉。"""
+    text = "title: x\ndate: y\n---\n" + _DIALOGUE
+    assert _speakers(text) == {"宽粉", "Aaron"}
+
+
+def test_meta_keys_never_become_speakers():
+    """即便 frontmatter 没被剥掉，YAML 元数据 key 也不能当角色。"""
+    text = "title: 一。\nAaron: 二。\ntitle: 三。\n"
+    assert "title" not in _speakers(text)
+
+
+def test_horizontal_rule_after_dialogue_is_not_frontmatter():
+    text = _DIALOGUE + "---\n* 参考：x\n"
+    assert _speakers(text) == {"宽粉", "Aaron"}

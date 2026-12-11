@@ -47,13 +47,75 @@ _UNCLOSED_COMMENT_RE = re.compile(r"<!--.*$", re.DOTALL)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _CHAPTER_MAX_LEVEL = 2
 # 剧本顶部的 YAML frontmatter（`---` 包裹的元数据块）。里面的 `title: ...`、
-# `description: ...` 半角冒号长得像 speaker tag，不先剥掉会让整份稿子解析失败。
-_FRONTMATTER_RE = re.compile(r"\A\s*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+# `description: ...`、`date: ...` 半角冒号长得像 speaker tag：一旦没被剥掉，
+# `title` / `date` 就是合法的短名字，会直接变成说话人。
+#
+# 允许 `---` 前面有 BOM、空行或 `# 标题`（很多编辑器/导出工具会这么排）。
+# 但 `---` 前面如果已经是「Speaker: 台词」这种正文，就不算 frontmatter 了。
+_FRONTMATTER_RE = re.compile(
+    r"\A(?:﻿)?(?:(?:[ \t]*\r?\n)|(?:[ \t]*#{1,6}[^\n]*\r?\n))*"
+    r"[ \t]*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)",
+    re.DOTALL,
+)
+# YAML 元数据行的形状：`key: value`，key 是 ASCII 标识符。
+_YAML_META_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_-]*\s*:")
+# 这些 key 出现即可断定整块是元数据，不是剧本台词。
+_META_KEYS = {"title", "date", "description", "author", "tags", "draft", "slug", "cover"}
+
+
+def _looks_like_frontmatter_block(lines: list[str], start: int) -> bool:
+    """`lines[start]` 是 `---`：判断接下来是不是 YAML 元数据块。"""
+    if start + 1 >= len(lines):
+        return False
+    body: list[str] = []
+    for line in lines[start + 1:]:
+        if line.strip() in {"---", "..."}:
+            if not body:
+                return False
+            meta = sum(1 for item in body if _YAML_META_RE.match(item))
+            keys = {
+                item.split(":", 1)[0].strip().lower()
+                for item in body if _YAML_META_RE.match(item)
+            }
+            return bool(keys & _META_KEYS) or meta * 2 >= len(body)
+        body.append(line)
+    return False
 
 
 def strip_frontmatter(text: str) -> str:
-    """去掉开头的 YAML frontmatter，保留其余内容。"""
-    return _FRONTMATTER_RE.sub("", text, count=1)
+    """去掉剧本顶部的 YAML frontmatter，保留其余内容。
+
+    先尝试正则快路径；不匹配时按行判断，覆盖 `---` 前有 BOM/空行/标题、
+    或收尾用 `...` 的写法。
+    """
+    stripped = _FRONTMATTER_RE.sub("", text, count=1)
+    if stripped != text:
+        return stripped
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        content = line.strip()
+        if not content or content.startswith("#"):
+            continue
+        if content == "---" and _looks_like_frontmatter_block([item.rstrip("\r\n") for item in lines], index):
+            # 找到收尾行后整块丢弃。
+            for end in range(index + 1, len(lines)):
+                if lines[end].strip() in {"---", "..."}:
+                    return "".join(lines[:index] + lines[end + 1:])
+        break
+
+    # 残缺的 frontmatter：开头少了 `---`，但前几行全是 YAML 元数据，
+    # 后面跟着一个孤立的 `---`。直接丢掉这一段元数据。
+    plain = [item.rstrip("\r\n") for item in lines]
+    if plain and _YAML_META_RE.match(plain[0]):
+        keys = {
+            item.split(":", 1)[0].strip().lower()
+            for item in plain if _YAML_META_RE.match(item)
+        }
+        if keys & _META_KEYS:
+            for end, item in enumerate(plain):
+                if item.strip() in {"---", "..."}:
+                    return "".join(lines[end + 1:])
+    return text
 
 
 
@@ -107,6 +169,10 @@ def _is_half_width_speaker(name: str, known: set[str]) -> bool:
         return False
     if name.lower() in known:
         return True
+    # YAML frontmatter 的 key（title/date/description…）长得完全像说话人。
+    # 即使 frontmatter 没被剥掉，也不能把它们当角色。
+    if name.strip().lower() in _META_KEYS:
+        return False
     if any(char in _TAGGED_NAME_FORBIDDEN_CHARS for char in name):
         return False
     if name[0] in _TAGGED_NAME_FORBIDDEN_PREFIX:

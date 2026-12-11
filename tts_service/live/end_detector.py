@@ -138,9 +138,10 @@ TAIL_WINDOW_TOKENS = 10    # 滑动窗口大小（中文按字、英文按词）
 # 窗口覆盖率门槛。0.6 的含义：目标最后 10 个字里，听到 6 个以上就算读到了
 # 结尾（ASR 常漏掉「的/了」这类虚词，取 1.0 会永远收不了段）。
 TAIL_MIN_RATIO = 0.60
-# 短目标（≤ 两个窗口）单独提高门槛：短句总共就十几个字，窗口占了大半，
-# 0.6 等于「10 个字只读到 6 个」，必须收得更严。
-TAIL_SHORT_MIN_RATIO = 0.95
+# 短目标（≤ 两个窗口）单独一套判据：百分比在几个 token 上过于苛刻。
+# 只要结尾读到了、且只差不超过这么多个 token，就认作说完。
+TAIL_SHORT_TAIL_RATIO = 0.60
+TAIL_SHORT_MAX_MISSING = 2
 # 窗口一直没被识别出来、但已经安静很久：认定说完了（防止 ASR 漏结尾导致卡死）。
 AUTO_COMPLETE_FORCED_SILENCE_MS = 3000
 
@@ -194,6 +195,37 @@ def spoken_progress(asr_text: str, target_text: str) -> int:
     return best_end
 
 
+def _short_target_done(
+    ratio: float,
+    asr_tokens: int,
+    target_tokens: int,
+    silence_ms: int,
+    tail_ratio: float,
+) -> bool:
+    """短台词（≤ 两个窗口）的收段判定。
+
+    短句没有“中间”可言：窗口就是整句，tail 与 ratio 测的是同一件事，
+    用百分比会过度苛刻——6 个 token 的「大家好，我是 Aaron。」ASR 漏掉
+    开头「大家」就只剩 4/6 = 0.67，任何静音都不收段，只能手动点结束。
+
+    改用「缺了几个 token」这把绝对尺子：
+
+    - 已经读到结尾（tail 达标）且只差 1–2 个 token：说完就收；
+    - token 数与目标一致：整句都识别到了，立即收（与长句同一语义）；
+    - 差得更多：要求整句基本对齐；
+    - 其余情况都必须真的安静下来。
+    """
+    if asr_tokens >= target_tokens and ratio >= 0.85:
+        return True
+    if silence_ms < AUTO_COMPLETE_SILENCE_MS:
+        return False
+    missing = max(0, target_tokens - asr_tokens)
+    tail_ok = tail_ratio >= TAIL_SHORT_TAIL_RATIO
+    if tail_ok and missing <= TAIL_SHORT_MAX_MISSING:
+        return True
+    return ratio >= 0.85
+
+
 def should_auto_complete(
     ratio: float,
     asr_tokens: int,
@@ -214,6 +246,10 @@ def should_auto_complete(
     pause in the middle of a paragraph, or an ASR result that pads the token
     count, must not close the take before the speaker reaches the last words.
     """
+    if target_tokens <= TAIL_WINDOW_TOKENS * 2:
+        return _short_target_done(
+            ratio, asr_tokens, target_tokens, silence_ms, tail_ratio,
+        )
     if ratio < 0.85:
         return False
     if asr_tokens >= target_tokens:
@@ -222,18 +258,9 @@ def should_auto_complete(
         # 的段落在识别到 85% 时 tail 仍只有 0.18，会一路掉到 3 秒强制静音，
         # 用户听感就是“说完很久才收段”。
         return True
-    # 短目标（不超过两个窗口）容错空间太小：窗口只要 60% 就放行，
-    # 会让「10 个字只读到 6 个」看起来像说完了。短稿要求窗口基本读全。
-    required_tail = (
-        TAIL_SHORT_MIN_RATIO if target_tokens <= TAIL_WINDOW_TOKENS * 2 else TAIL_MIN_RATIO
-    )
-    if tail_ratio < required_tail:
+    if tail_ratio < TAIL_MIN_RATIO:
         # 结尾没说到：可能还在说，也可能 ASR 把结尾吞了。
         # 只有“已经安静很久”才认作说完，避免卡死在 9x%。
-        # 短目标不吃这条兜底：它总共十几个字，12/13 也可能只是没念完最后
-        # 一个词，等 3 秒就收段会让用户觉得“话没说完就被切断”。
-        if target_tokens <= TAIL_WINDOW_TOKENS * 2:
-            return False
         return (
             ratio >= AUTO_COMPLETE_MIN_RATIO
             and silence_ms >= AUTO_COMPLETE_FORCED_SILENCE_MS

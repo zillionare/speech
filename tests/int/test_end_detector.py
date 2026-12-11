@@ -287,8 +287,9 @@ class AutoCompleteTests(unittest.TestCase):
 
     def test_full_tokens_closes_immediately(self):
         # 原快速路径：token 齐全且对齐 ≥85%，不需要等静音。
-        self.assertTrue(should_auto_complete(0.93, 10, 10, 0))
-        self.assertTrue(should_auto_complete(0.85, 10, 10, 0))
+        # 用 30 个 token 的长目标，避免落进短目标分支。
+        self.assertTrue(should_auto_complete(0.93, 30, 30, 0))
+        self.assertTrue(should_auto_complete(0.85, 30, 30, 0))
 
     def test_93_percent_after_one_second_silence_closes(self):
         # ASR 少最后一个词（9/10 tokens）却已对齐 93%：静音兜底收段。
@@ -299,13 +300,14 @@ class AutoCompleteTests(unittest.TestCase):
         self.assertFalse(should_auto_complete(0.93, 9, 10, 400))
 
     def test_low_alignment_never_closes_even_after_long_silence(self):
-        self.assertFalse(should_auto_complete(0.60, 6, 10, 5000))
-        self.assertFalse(should_auto_complete(0.89, 9, 10, 5000))
+        # 长目标：对齐率不够时，再长的静音也不收。
+        self.assertFalse(should_auto_complete(0.60, 18, 30, 5000))
+        self.assertFalse(should_auto_complete(0.89, 27, 30, 5000))
 
     def test_full_tokens_closes_at_fast_path_threshold(self):
         # token 齐全且对齐达到 85%：立即收段，不必等静音。
-        self.assertFalse(should_auto_complete(0.84, 10, 10, 5000))
-        self.assertTrue(should_auto_complete(0.85, 10, 10, 0))
+        self.assertFalse(should_auto_complete(0.84, 30, 30, 5000))
+        self.assertTrue(should_auto_complete(0.85, 30, 30, 0))
 
     def test_long_take_needs_the_ending(self):
         """长段落只说到一半、中途换气时，不许因为对齐率高就收段。"""
@@ -381,37 +383,35 @@ class SlidingWindowTailTests(unittest.TestCase):
                 f"{fraction:.0%} 就说完了？",
             )
 
-    def test_short_target_requires_the_full_window(self):
-        """短目标不能用 0.6 放行：10 个字只读到 6 个不算说完。"""
+    def test_short_target_still_rejects_half_spoken_lines(self):
+        """短目标宽容对 1–2 个词，但不能把“只说了一半”当成说完。"""
         from tts_service.live.end_detector import (
             compute_alignment_ratio, should_auto_complete, tail_completion_ratio, tokenize_text,
         )
 
         target = "今天我们来聊三个重要的话题"
         total = len(tokenize_text(target))
-        for cut in range(total - 1, 0, -1):
+        for cut in range(1, total - 3):
             spoken = target[:cut]
             ratio = compute_alignment_ratio(spoken, target)
             tail = tail_completion_ratio(spoken, target)
-            # 用常规静音阈值（600ms）：3 秒强制兜底是另一条已知路径，
-            # 语义是「识别已到 90% 且安静够久」，不属于本条要测的场景。
             self.assertFalse(
-                should_auto_complete(ratio, len(tokenize_text(spoken)), total, 600, tail),
-                f"短目标读到 {cut}/{total} 就收段了",
+                should_auto_complete(ratio, len(tokenize_text(spoken)), total, 3000, tail),
+                f"短目标只读到 {cut}/{total} 就收段了",
             )
-        # 读全才收。
-        self.assertTrue(
-            should_auto_complete(1.0, total, total, 600, 1.0),
-        )
 
-    def test_short_target_ignores_forced_silence_fallback(self):
-        """短目标即使安静 3 秒也不走强制兜底：12/13 可能只是最后一个词没说清。"""
+    def test_short_target_tolerates_a_word_or_two(self):
+        """短目标漏 1–2 个 token 属于 ASR 常态，安静后应当收段。
+
+        事故背景：「大家好，我是 Aaron。」被识别成「好，我是 Aaron。」，
+        ratio 只有 4/6=0.67，旧逻辑任何静音都不收，只能手动点结束。
+        """
         from tts_service.live.end_detector import should_auto_complete
 
-        # 13 个 token 的短目标，读到 12 个、安静 3 秒：仍不收。
-        self.assertFalse(should_auto_complete(0.92, 12, 13, 3000, 0.90))
-        # 长目标同样条件下走兜底（防止 ASR 漏结尾卡死）。
-        self.assertTrue(should_auto_complete(0.97, 60, 76, 3000, 0.30))
+        # 13 个 token 读到 12 个：结尾窗口达标 -> 安静 600ms 即收。
+        self.assertTrue(should_auto_complete(0.92, 12, 13, 600, 0.90))
+        # 6 个 token 读到 4 个（漏掉开头两个字）：同样收。
+        self.assertTrue(should_auto_complete(0.67, 4, 6, 600, 0.67))
 
     def test_mid_sentence_never_closes_on_short_target(self):
         """读到第 6 个字（窗口 60%）但整句只对齐 46%，不能收段。"""

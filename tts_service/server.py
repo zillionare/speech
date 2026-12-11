@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import time
@@ -202,6 +203,30 @@ def _merge_live_audio(session: dict) -> Optional[str]:
     write_mix_wav(plan, session_dir, output)
     normalize_wav_loudness(output)
     return output.name
+
+
+def _transcode_to_segment_wav(source: Path, target: Path) -> None:
+    """把任意浏览器录音格式转成演播统一的 16 kHz 单声道 16-bit WAV。
+
+    手动录音直接在浏览器里录（webm/opus 或 wav），格式与自动录音写出的
+    seg_*.wav 不同；混音与导出都按 16 kHz 单声道读，这里统一一次。
+    """
+    from .engines.base import _FFMPEG_PATH
+
+    if not _FFMPEG_PATH:
+        raise RuntimeError("ffmpeg 不可用，无法转码手动录音")
+    completed = subprocess.run(
+        [
+            _FFMPEG_PATH, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source),
+            "-ar", "16000", "-ac", "1", "-acodec", "pcm_s16le",
+            str(target),
+        ],
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or b"").decode("utf-8", errors="replace")[:200]
+        raise RuntimeError(f"录音转码失败：{detail}")
 
 
 def _trim_pcm_silence(
@@ -2520,11 +2545,11 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                         ):
                             remainder = bytes(asr_buffer)
                             asr_buffer.clear()
-                            padded = remainder + b"\x00" * (asr_chunk_bytes - len(remainder))
+                            # 不补零：零填充会让 ASR 把静音当成语音开头。
                             await asr_queue.put((
                                 session.get("cursor", 0),
                                 record_state["generation"],
-                                padded,
+                                remainder,
                                 len(record_buffers.get(session.get("cursor", 0), b"")) // 32,
                             ))
                         if frame.get("type") == "record_done" and config.asr.enabled:
@@ -3156,6 +3181,67 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             "start_seconds": round(starts.get(index, 0.0), 3),
             "total_seconds": round(total, 3),
             "long_pauses": seg.get("long_pauses") or [],
+        }
+
+    @app.post("/api/live/{session_id}/segment/{index}/manual-record")
+    async def save_manual_recording(session_id: str, index: int, request: Request) -> dict:
+        """保存一段手工录音（手动模式）。
+
+        自动收段依赖 ASR 对齐，遇到识别不准时反而会卡住或提前结束。这里给
+        用户一条完全绕开 ASR 的路：点一下开始录，再点一下停止并保存，全程
+        不转写、不判定，原稿保持不变。
+
+        请求体：``base64``（完整录音）与可选 ``mime``。音频统一转成 16 kHz
+        单声道 16-bit PCM，与自动录音写出的 seg_*.wav 保持一致。
+        """
+        session = live_studio_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+        segs = session["segments"]
+        if index < 0 or index >= len(segs):
+            raise HTTPException(status_code=404, detail="SEGMENT_NOT_FOUND")
+
+        body = await request.json()
+        payload = str(body.get("base64") or "")
+        if not payload:
+            raise HTTPException(status_code=400, detail="AUDIO_REQUIRED")
+        try:
+            raw = base64.b64decode(payload, validate=False)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="AUDIO_INVALID") from exc
+        if not raw:
+            raise HTTPException(status_code=400, detail="AUDIO_EMPTY")
+        if len(raw) > 60 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="AUDIO_TOO_LARGE")
+
+        wav_path = _live_segment_wav(session, index)
+        tmp_path = wav_path.with_name(f".manual_{index:04d}.src")
+        tmp_path.write_bytes(raw)
+        loop = asyncio.get_event_loop()
+        try:
+            await loop.run_in_executor(None, _transcode_to_segment_wav, tmp_path, wav_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        await loop.run_in_executor(None, normalize_wav_loudness, wav_path)
+
+        seg = segs[index]
+        seg["audio_filename"] = wav_path.name
+        seg["loudness_normalized"] = True
+        seg["status"] = "recorded"
+        # 手动模式只收下录音，不改稿：内容以用户实际说的为准，但文本保持原样。
+        seg["source"] = "live"
+        seg.pop("long_pauses", None)
+        _save_live_meta(session)
+        session["cursor"] = max(int(session.get("cursor") or 0), index)
+
+        version = wav_path.stat().st_mtime_ns if wav_path.exists() else 0
+        result = get_live_session(session_id)
+        return {
+            "session_id": session_id,
+            "index": index,
+            "audio_url": f"/api/live/{session_id}/audio/{wav_path.name}?v={version}",
+            "text": seg.get("text") or "",
+            "session": result,
         }
 
     @app.post("/api/live/{session_id}/segment/{index}/compress-pauses")

@@ -4174,5 +4174,35 @@
   },
   "@yovoice.live.finishKeepScriptHint": {
     "defaultMessage": "Keep the take but leave the script unchanged. Use this when recognition was off or you just misspoke."
+  },
+  "@yovoice.live.manualRecord": {
+    "defaultMessage": "Record manually"
+  },
+  "@yovoice.live.manualRecordHint": {
+    "defaultMessage": "Click to start recording, click again to stop and save. No speech recognition runs and the script stays unchanged."
+  },
+  "@yovoice.live.manualStop": {
+    "defaultMessage": "Stop and save"
+  },
+  "@yovoice.live.manualStopHint": {
+    "defaultMessage": "Stop recording and save this take."
+  },
+  "@yovoice.live.manualRecording": {
+    "defaultMessage": "Recording segment {n}… click again to stop and save"
+  },
+  "@yovoice.live.manualSaved": {
+    "defaultMessage": "Segment {n} saved"
+  },
+  "@yovoice.live.manualEmpty": {
+    "defaultMessage": "Nothing was recorded"
+  },
+  "@yovoice.live.manualBusy": {
+    "defaultMessage": "Finish the current manual recording first"
+  },
+  "@yovoice.live.restartFromSegment": {
+    "defaultMessage": "Restart from segment {n}"
+  },
+  "@yovoice.live.restartFromSegmentHint": {
+    "defaultMessage": "Discard the selected segment and everything after it, then resume from there. Earlier takes are kept."
   }
 }

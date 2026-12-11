@@ -216,6 +216,27 @@ export function updateLiveSegment(
   });
 }
 
+export interface LiveManualRecordResult {
+  session_id: string;
+  index: number;
+  audio_url: string;
+  text: string;
+  session: LiveSessionDetail;
+}
+
+// 手动录音：整段音频一次上传，服务端不跑 ASR、不改稿。
+export function saveManualRecording(
+  sessionId: string,
+  index: number,
+  base64: string,
+): Promise<LiveManualRecordResult> {
+  return request<LiveManualRecordResult>(`/api/live/${sessionId}/segment/${index}/manual-record`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base64 }),
+  });
+}
+
 export interface LiveCompressPausesResult {
   index: number;
   audio_filename: string;

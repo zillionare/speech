@@ -10,11 +10,12 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { useTranslator } from '@astryxdesign/core/i18n';
 import { Check, Download, Mic, Pause, Play, Plus, RefreshCw, Square, Timer, Undo2, Volume2, X } from 'lucide-react';
 import { AppDialog } from '../../shared/ui/app-dialog';
+import { toBase64 } from '../../shared/lib/sound';
 import { Selector } from '../../shared/selector';
 import {
   analyzeLiveScript, compressLivePauses, deleteLiveSession, exportLiveSession, generateLiveSegment, getLiveSession,
   listAvailableVoices, listLiveSessions,
-  prefetchLiveTts, startLiveSession, updateLiveSegment,
+  prefetchLiveTts, saveManualRecording, startLiveSession, updateLiveSegment,
   type LiveAsrStatus, type LiveChapter, type LiveScriptAnalysis, type LiveSegment, type LiveSegmentStatus, type LiveSession, type LiveSessionDetail,
 } from './live-api';
 import { LiveDriver, type LiveDriverCallbacks } from './live-driver';
@@ -78,6 +79,12 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
   const [recordScript, setRecordScript] = useState<{ index: number; text: string } | null>(null);
   const [alignment, setAlignment] = useState<number | null>(null);
   const [micActive, setMicActive] = useState(false);
+  // 手动录音：完全绕开 ASR 与自动收段。点一下开始录，再点一下停止并保存。
+  const [manualRecordingIndex, setManualRecordingIndex] = useState<number | null>(null);
+  const [manualSavingIndex, setManualSavingIndex] = useState<number | null>(null);
+  const manualRecorderRef = useRef<MediaRecorder | null>(null);
+  const manualChunksRef = useRef<Blob[]>([]);
+  const manualStreamRef = useRef<MediaStream | null>(null);
   // 输入设备：默认用系统麦克风（空串），用户选择后跨会话记住。
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [micDeviceId, setMicDeviceId] = useState<string>(() => {
@@ -653,6 +660,65 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
     driverRef.current?.togglePause();
   }
 
+  // ── 手动录音 ──
+  // 演播里遇到的情况太多：ASR 不准、正文与台词差太多、只想快速补一段。
+  // 手动模式完全不跑识别，点一下开始录、再点一下停止并直接保存，原稿不动。
+  async function handleManualRecord(index: number): Promise<void> {
+    if (!sessionId) return;
+    if (manualRecordingIndex === index) {
+      manualRecorderRef.current?.stop();
+      return;
+    }
+    if (manualRecordingIndex !== null) {
+      setHint(t('@yovoice.live.manualBusy'));
+      setHintIsError(true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: micDeviceId ? { deviceId: { exact: micDeviceId } } : true,
+      });
+      manualStreamRef.current = stream;
+      manualChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = event => { if (event.data.size) manualChunksRef.current.push(event.data); };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(track => track.stop());
+        manualStreamRef.current = null;
+        manualRecorderRef.current = null;
+        setManualRecordingIndex(null);
+        const blob = new Blob(manualChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        manualChunksRef.current = [];
+        if (!blob.size) { setHint(t('@yovoice.live.manualEmpty')); setHintIsError(true); return; }
+        setManualSavingIndex(index);
+        void toBase64(blob)
+          .then(base64 => saveManualRecording(sessionId, index, base64))
+          .then(result => {
+            setSegments(result.session.segments);
+            applyTimeline(result.session);
+            setHint(t('@yovoice.live.manualSaved', { n: index + 1 }));
+            setHintIsError(false);
+          })
+          .catch(error => { setHint((error as Error).message); setHintIsError(true); })
+          .finally(() => setManualSavingIndex(null));
+      };
+      manualRecorderRef.current = recorder;
+      recorder.start();
+      setManualRecordingIndex(index);
+      setHint(t('@yovoice.live.manualRecording', { n: index + 1 }));
+      setHintIsError(false);
+    } catch (error) {
+      setHint(t('@yovoice.live.micDenied', { reason: (error as Error).message }));
+      setHintIsError(true);
+    }
+  }
+
+  // 卸载时停止手动录音，避免麦克风一直开着。
+  useEffect(() => () => {
+    manualRecorderRef.current?.stop();
+    manualStreamRef.current?.getTracks().forEach(track => track.stop());
+  }, []);
+
   // 抢话（真重叠）：按下开始、松开结束，AI 继续以 -12dB 播放。
   const handleInterruptStart = useCallback((): void => {
     if (runStateRef.current !== 'AI_SPEAKING') return;
@@ -1023,6 +1089,17 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
 
     <HStack className="live-toolbar" gap={2} vAlign="center" wrap="wrap">
       <Button size="sm" variant="primary" icon={<Play />} label={t('@yovoice.live.start')} data-testid="live-start" isDisabled={!canStart} isLoading={starting} onClick={() => void handleStart()} />
+      {/* 从选中的那一段重开演播：服务端只丢弃该段及之后的音频，前面的成果保留。 */}
+      {selectedIndex !== null && runState !== 'RECORDING' ? <Button
+        size="sm"
+        icon={<RefreshCw />}
+        label={t('@yovoice.live.restartFromSegment', { n: selectedIndex + 1 })}
+        data-testid="live-restart-from"
+        tooltip={t('@yovoice.live.restartFromSegmentHint')}
+        isDisabled={starting || !sessionId}
+        isLoading={starting}
+        onClick={() => void handleRerecordSegment(selectedIndex)}
+      /> : null}
       <Button size="sm" icon={runState === 'PAUSED' ? <Play /> : <Pause />} label={runState === 'PAUSED' ? t('@yovoice.live.resume') : t('@yovoice.live.pause')} data-testid="live-pause" isDisabled={!driving || runState === 'GENERATING'} onClick={handleTogglePause} />
       <Button
         size="sm"
@@ -1219,14 +1296,23 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
                 {segment.source === 'live' ? (
                   <button
                     type="button"
-                    className="live-seg-regen"
+                    className={`live-seg-regen ${manualRecordingIndex === segment.index ? 'is-recording' : ''}`}
                     data-testid={`live-segment-rerecord-${segment.index}`}
-                    aria-label={t('@yovoice.live.rerecord')}
-                    title={t('@yovoice.live.rerecordHint')}
-                    disabled={starting || !sessionId}
-                    onClick={() => void handleRerecordSegment(segment.index)}
+                    aria-pressed={manualRecordingIndex === segment.index}
+                    aria-label={manualRecordingIndex === segment.index
+                      ? t('@yovoice.live.manualStop')
+                      : t('@yovoice.live.manualRecord')}
+                    title={manualRecordingIndex === segment.index
+                      ? t('@yovoice.live.manualStopHint')
+                      : t('@yovoice.live.manualRecordHint')}
+                    disabled={manualSavingIndex !== null || starting}
+                    onClick={() => void handleManualRecord(segment.index)}
                   >
-                    <Mic size={14} />
+                    {manualSavingIndex === segment.index
+                      ? <RefreshCw size={14} className="spin" />
+                      : manualRecordingIndex === segment.index
+                        ? <Square size={14} fill="currentColor" />
+                        : <Mic size={14} />}
                   </button>
                 ) : (
                   <button

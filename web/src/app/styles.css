@@ -1136,6 +1136,17 @@
   .live-seg-regen:hover:not(:disabled) { border-color: var(--app-accent); color: var(--app-accent); }
   .live-seg-regen:disabled { opacity: .45; cursor: not-allowed; }
   .live-seg-regen .spin { animation: record-spin 1s linear infinite; }
+  /* 手动录音中：按钮变红并呼吸，提示“再点一下停止”。 */
+  .live-seg-regen.is-recording {
+    border-color: var(--app-danger, #d93a3a);
+    color: var(--app-danger, #d93a3a);
+    background: color-mix(in srgb, var(--app-danger, #d93a3a) 12%, var(--app-white));
+    animation: record-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes record-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--app-danger, #d93a3a) 45%, transparent); }
+    50% { box-shadow: 0 0 0 5px transparent; }
+  }
   .live-seg-pause-warn { flex: none; display: inline-flex; align-items: center; gap: 3px; height: calc(var(--spacing-6) + 2px); padding: 0 6px; border: var(--border-width) solid var(--app-line); border-radius: var(--radius-full); background: var(--app-white); color: var(--color-warning, #b26a00); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
   .live-seg-pause-warn:hover:not(:disabled) { border-color: var(--color-warning, #b26a00); }
   .live-seg-pause-warn:disabled { opacity: .45; cursor: not-allowed; }

@@ -4174,5 +4174,35 @@
   },
   "@yovoice.live.finishKeepScriptHint": {
     "defaultMessage": "收下這段錄音，但原稿保持不變：識別不準或只是口誤時選這個。"
+  },
+  "@yovoice.live.manualRecord": {
+    "defaultMessage": "手動錄音"
+  },
+  "@yovoice.live.manualRecordHint": {
+    "defaultMessage": "點一下開始錄製，再點一下停止並儲存。全程不跑語音辨識，原稿保持不變。"
+  },
+  "@yovoice.live.manualStop": {
+    "defaultMessage": "停止並儲存"
+  },
+  "@yovoice.live.manualStopHint": {
+    "defaultMessage": "停止錄製並儲存這段錄音。"
+  },
+  "@yovoice.live.manualRecording": {
+    "defaultMessage": "正在為第 {n} 段錄音…再次點擊結束並儲存"
+  },
+  "@yovoice.live.manualSaved": {
+    "defaultMessage": "第 {n} 段已儲存"
+  },
+  "@yovoice.live.manualEmpty": {
+    "defaultMessage": "沒有錄到聲音"
+  },
+  "@yovoice.live.manualBusy": {
+    "defaultMessage": "請先結束目前的手動錄音"
+  },
+  "@yovoice.live.restartFromSegment": {
+    "defaultMessage": "從第 {n} 段重演"
+  },
+  "@yovoice.live.restartFromSegmentHint": {
+    "defaultMessage": "丟掉選中的這一段及其之後的音訊，從這一段重新開始演播；前面的成果保留。"
   }
 }

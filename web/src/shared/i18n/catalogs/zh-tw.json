@@ -3878,6 +3878,9 @@
   "@yovoice.live.interruptHold": {
     "defaultMessage": "按住搶話（T）· 請戴耳機"
   },
+  "@yovoice.live.interruptTooltip": {
+    "defaultMessage": "搶話：AI 還在說的時候按住（或按 T），你可以直接插話。AI 會繼續低聲說，你的聲音單獨錄下來，匯出時混回去。放開結束。需要戴耳機，否則麥克風會把 AI 的聲音也錄進去。"
+  },
   "@yovoice.live.interruptActive": {
     "defaultMessage": "正在搶話 · AI 已降低音量，鬆開結束"
   },

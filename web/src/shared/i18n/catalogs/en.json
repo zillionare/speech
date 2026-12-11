@@ -3878,6 +3878,9 @@
   "@yovoice.live.interruptHold": {
     "defaultMessage": "Hold to interrupt (T) · wear headphones"
   },
+  "@yovoice.live.interruptTooltip": {
+    "defaultMessage": "Interrupt: while the AI is still speaking, hold this button (or press T) to cut in. The AI keeps talking at a lower volume and your voice is recorded on a separate track, mixed back in on export. Release to finish. Wear headphones, or the mic will also pick up the AI audio."
+  },
   "@yovoice.live.interruptActive": {
     "defaultMessage": "Interrupting — AI is ducked, release to stop"
   },

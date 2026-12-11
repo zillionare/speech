@@ -1026,6 +1026,7 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
         variant={interruptActive ? 'primary' : 'secondary'}
         label={interruptActive ? t('@yovoice.live.interruptActiveButton') : t('@yovoice.live.interrupt')}
         data-testid="live-interrupt"
+        tooltip={t('@yovoice.live.interruptTooltip')}
         isDisabled={runState !== 'AI_SPEAKING' || (!playbackActive && !interruptActive)}
         onPointerDown={event => { event.preventDefault(); handleInterruptStart(); }}
         onPointerUp={handleInterruptEnd}
@@ -1046,17 +1047,19 @@ export function LiveStudio({ active = true }: { active?: boolean }) {
       ) : null}
       <Button size="sm" icon={<Volume2 />} label={previewMode ? t('@yovoice.live.previewStop') : t('@yovoice.live.preview')} data-testid="live-preview" isDisabled={!previewMode && !previewable} onClick={handleTogglePreview} />
       <Button size="sm" icon={<Download />} label={t('@yovoice.live.export')} data-testid="live-export" isDisabled={!canExport} isLoading={exporting} onClick={() => void handleExport()} />
-      {/* 多麦克风时选输入设备；只有默认设备时隐藏，避免工具栏多一个无意义的控件。 */}
+      {/* 多麦克风时选输入设备；只有默认设备时隐藏，避免工具栏多一个无意义的控件。
+          用麦克风图标代替文字标签，否则窄屏下标签与下拉会折成两行。 */}
       {micDevices.length > 1 ? <Selector
         label={t('@yovoice.live.micLabel')}
+        isLabelHidden
+        startIcon={<Mic />}
         data-testid="live-mic-device"
         size="sm"
-        width="14rem"
+        width="13rem"
         value={micDeviceId}
         options={micOptions}
         onChange={chooseMicDevice}
-      /> : null}
-    </HStack>
+      /> : null}    </HStack>
 
     {missingVoices.length > 0 ? <p className="live-warning error" data-testid="live-missing-voices">{t('@yovoice.live.missingVoices', { names: missingVoices.join('、') })}</p> : null}
 

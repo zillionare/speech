@@ -14,6 +14,7 @@ import numpy as np
 import soundfile as sf
 
 from tts_service.config import Config, load_config, save_config_to_yaml
+from tts_service.engines.fish_drama import NEUTRAL_REF_TEXT
 from tts_service.engines.minimax import MiniMaxEngine
 from tts_service.engines.omnivoice import OmniVoiceRemoteEngine
 from tts_service.sample_manager import SampleManager
@@ -173,7 +174,9 @@ class FishDramaEngineTests(unittest.TestCase):
         self.assertEqual(payload["model"], "fish-audio-drama-3-4bit")
         # 表演指令是普通文本，不能被清洗。
         self.assertEqual(payload["input"], text)
-        self.assertEqual(payload["ref_text"], "这是参考文本。")
+        # ref_text 必须是中性文本：Drama 3 会把它当作「已说过的上文」续读，
+        # 参考稿若与台词重叠，就会念出参考稿的剩余部分（见 test_fish_ref_overlap）。
+        self.assertEqual(payload["ref_text"], NEUTRAL_REF_TEXT)
         self.assertTrue(payload["ref_audio"])
         self.assertEqual(payload["language"], "chinese")
         self.assertAlmostEqual(payload["temperature"], 0.7)

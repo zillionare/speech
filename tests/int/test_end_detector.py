@@ -330,5 +330,114 @@ class AutoCompleteTests(unittest.TestCase):
         self.assertEqual(tail_completion_ratio("", target), 0.0)
 
 
+class SlidingWindowTailTests(unittest.TestCase):
+    """结尾判定用固定滑动窗口，长文与短文同一把尺子。
+
+    事故背景：115 字的段落，ASR 识别到 85% 时 tail_ratio 仍只有 0.18
+    （旧实现按目标长度的 15% 取窗口，窗口随长度放大），收段一路退到
+    3 秒强制静音，用户听感是「说完很久才停」。
+    """
+
+    LONG = (
+        "没错，一代大师谢幕，让人唏嘘。而把视线转回咱们代码和硅片驱动的量化世界里，"
+        "你会发现，刚刚过去的第四季度——从 9 月到 12 月上旬这短短九十多天——"
+        "同样划出了一道无比锋利的分水岭。"
+    )
+    SHORT = "如果要我提炼，脑子里跳出来的就是四个字：祛魅与重构。"
+
+    def test_long_take_tail_rises_once_ending_is_spoken(self):
+        from tts_service.live.end_detector import tail_completion_ratio
+
+        # 只说到 85%：结尾窗口还没被覆盖。
+        early = tail_completion_ratio(self.LONG[: int(len(self.LONG) * 0.85)], self.LONG)
+        # 说到 95%：结尾已经读到。
+        late = tail_completion_ratio(self.LONG[: int(len(self.LONG) * 0.95)], self.LONG)
+        self.assertLess(early, 0.5)
+        self.assertGreaterEqual(late, 0.6)
+
+    def test_long_take_closes_after_600ms_once_ending_spoken(self):
+        from tts_service.live.end_detector import (
+            compute_alignment_ratio, should_auto_complete, tail_completion_ratio, tokenize_text,
+        )
+
+        target_tokens = len(tokenize_text(self.LONG))
+        spoken = self.LONG[: int(len(self.LONG) * 0.95)]
+        ratio = compute_alignment_ratio(spoken, self.LONG)
+        tail = tail_completion_ratio(spoken, self.LONG)
+        self.assertTrue(should_auto_complete(ratio, len(tokenize_text(spoken)), target_tokens, 600, tail))
+
+    def test_long_take_does_not_close_midway(self):
+        from tts_service.live.end_detector import (
+            compute_alignment_ratio, should_auto_complete, tail_completion_ratio, tokenize_text,
+        )
+
+        target_tokens = len(tokenize_text(self.LONG))
+        for fraction in (0.5, 0.7, 0.85):
+            spoken = self.LONG[: int(len(self.LONG) * fraction)]
+            ratio = compute_alignment_ratio(spoken, self.LONG)
+            tail = tail_completion_ratio(spoken, self.LONG)
+            self.assertFalse(
+                should_auto_complete(ratio, len(tokenize_text(spoken)), target_tokens, 600, tail),
+                f"{fraction:.0%} 就说完了？",
+            )
+
+    def test_short_target_requires_the_full_window(self):
+        """短目标不能用 0.6 放行：10 个字只读到 6 个不算说完。"""
+        from tts_service.live.end_detector import (
+            compute_alignment_ratio, should_auto_complete, tail_completion_ratio, tokenize_text,
+        )
+
+        target = "今天我们来聊三个重要的话题"
+        total = len(tokenize_text(target))
+        for cut in range(total - 1, 0, -1):
+            spoken = target[:cut]
+            ratio = compute_alignment_ratio(spoken, target)
+            tail = tail_completion_ratio(spoken, target)
+            # 用常规静音阈值（600ms）：3 秒强制兜底是另一条已知路径，
+            # 语义是「识别已到 90% 且安静够久」，不属于本条要测的场景。
+            self.assertFalse(
+                should_auto_complete(ratio, len(tokenize_text(spoken)), total, 600, tail),
+                f"短目标读到 {cut}/{total} 就收段了",
+            )
+        # 读全才收。
+        self.assertTrue(
+            should_auto_complete(1.0, total, total, 600, 1.0),
+        )
+
+    def test_short_target_ignores_forced_silence_fallback(self):
+        """短目标即使安静 3 秒也不走强制兜底：12/13 可能只是最后一个词没说清。"""
+        from tts_service.live.end_detector import should_auto_complete
+
+        # 13 个 token 的短目标，读到 12 个、安静 3 秒：仍不收。
+        self.assertFalse(should_auto_complete(0.92, 12, 13, 3000, 0.90))
+        # 长目标同样条件下走兜底（防止 ASR 漏结尾卡死）。
+        self.assertTrue(should_auto_complete(0.97, 60, 76, 3000, 0.30))
+
+    def test_mid_sentence_never_closes_on_short_target(self):
+        """读到第 6 个字（窗口 60%）但整句只对齐 46%，不能收段。"""
+        from tts_service.live.end_detector import (
+            compute_alignment_ratio, should_auto_complete, tail_completion_ratio,
+        )
+
+        target = "今天我们来聊三个重要的话题"
+        spoken = target[:6]
+        ratio = compute_alignment_ratio(spoken, target)
+        tail = tail_completion_ratio(spoken, target)
+        self.assertAlmostEqual(tail, 0.30, places=2)
+        self.assertFalse(should_auto_complete(ratio, 6, 13, 600, tail))
+
+    def test_window_is_fixed_regardless_of_target_length(self):
+        from tts_service.live import end_detector
+
+        self.assertEqual(end_detector.TAIL_WINDOW_TOKENS, 10)
+        # 长文本整句说完必然覆盖窗口。
+        self.assertGreaterEqual(
+            end_detector.tail_completion_ratio(self.LONG, self.LONG), 0.99,
+        )
+        self.assertGreaterEqual(
+            end_detector.tail_completion_ratio(self.SHORT, self.SHORT), 0.99,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

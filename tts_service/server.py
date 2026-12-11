@@ -1945,12 +1945,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             if not pcm or not asr.is_ready:
                 return ""
             target = asr_prompt_for(index)
-            loop = asyncio.get_event_loop()
             try:
+                # transcribe_chunk 本身是协程，直接 await（不要放进
+                # run_in_executor：那要求同步函数，会报
+                # "coroutines cannot be used with run_in_executor"）。
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None, asr.transcribe_chunk, pcm, target,
-                    ),
+                    asr.transcribe_chunk(pcm, prompt=target),
                     timeout=min(30.0, float(config.asr.remote_timeout or 30.0)),
                 )
             except Exception as exc:  # noqa: BLE001 - 重转失败不应影响本段
@@ -2303,6 +2303,19 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 silence_ms,
                 tail_completion_ratio(record_state["transcript"], target_text),
             ):
+                # 诊断：收段被卡住时把四个判据一起打出来，便于定位是
+                # 对齐率不够、结尾没说到，还是静音还没攒够。每段每 2 秒最多一次。
+                now = time.monotonic()
+                if now - record_state.get("last_block_log", 0.0) >= 2.0:
+                    record_state["last_block_log"] = now
+                    logger.info(
+                        "auto_complete blocked seg=%s ratio=%.2f tokens=%d/%d "
+                        "tail=%.2f silence=%dms transcript=%r",
+                        cur, float(record_state["ratio"]), len(asr_tokens),
+                        len(target_tokens),
+                        tail_completion_ratio(record_state["transcript"], target_text),
+                        silence_ms, (record_state["transcript"] or "")[-40:],
+                    )
                 return False
             record_state["auto_done"] = True
             record_state["auto_done_index"] = cur
@@ -2351,9 +2364,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                     if config.asr.enabled and asr.is_ready and asr_buffer:
                         remainder = bytes(asr_buffer)
                         asr_buffer.clear()
-                        padded = remainder + b"\x00" * (asr_chunk_bytes - len(remainder))
+                        # 不补零：零填充会让 ASR 把静音当成语音开头，反而更慢。
                         await asr_queue.put((
-                            cur, record_state["generation"], padded,
+                            cur, record_state["generation"], remainder,
                             len(record_buffers.get(cur, b"")) // 32,
                         ))
                         asr_silence_ms = 0

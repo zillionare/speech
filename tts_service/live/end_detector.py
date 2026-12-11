@@ -126,35 +126,72 @@ def compute_alignment_ratio(asr_text: str, target_text: str) -> float:
 AUTO_COMPLETE_MIN_RATIO = 0.90
 AUTO_COMPLETE_SILENCE_MS = 600
 
-# 结尾覆盖率：长段落在中途停顿、或 ASR 多吐了几个词时，整体对齐率可能已经很高，
-# 但用户其实还没说完。必须确认“结尾那段话”已经说到了，才能收段。
-TAIL_MIN_RATIO = 0.80      # 结尾覆盖率门槛
-TAIL_RATIO_SPAN = 0.15     # 结尾取目标文本的 15%
-TAIL_RATIO_MIN_TOKENS = 6  # 至少取 6 个 token
-TAIL_RATIO_MAX_TOKENS = 30 # 最多取 30 个 token
-# 结尾一直没被识别出来、但已经安静很久：认定说完了（防止 ASR 漏结尾导致卡死）。
+# 读到哪了：用固定长度 N 的滑动窗口判断，而不是按目标文本的百分比。
+#
+# 按百分比取（原先取末尾 15%，上限 30）在长文上会失灵：窗口随目标长度放大，
+# ASR 只识别到前 85% 时窗口里几乎全是没读到的字，覆盖率长期贴地，收段只能
+# 一路退到 3 秒强制静音——用户听感就是“说完很久才停”。
+#
+# 固定 N 个 token 的窗口只关心「最后 N 个字读到了没有」，长文与短文的判据
+# 因此一致：读到哪儿，窗口就跟着滑到哪儿。
+TAIL_WINDOW_TOKENS = 10    # 滑动窗口大小（中文按字、英文按词）
+# 窗口覆盖率门槛。0.6 的含义：目标最后 10 个字里，听到 6 个以上就算读到了
+# 结尾（ASR 常漏掉「的/了」这类虚词，取 1.0 会永远收不了段）。
+TAIL_MIN_RATIO = 0.60
+# 短目标（≤ 两个窗口）单独提高门槛：短句总共就十几个字，窗口占了大半，
+# 0.6 等于「10 个字只读到 6 个」，必须收得更严。
+TAIL_SHORT_MIN_RATIO = 0.95
+# 窗口一直没被识别出来、但已经安静很久：认定说完了（防止 ASR 漏结尾导致卡死）。
 AUTO_COMPLETE_FORCED_SILENCE_MS = 3000
 
 
 def tail_completion_ratio(asr_text: str, target_text: str) -> float:
-    """目标文本**结尾**那一段被说到的比例（0~1）。
+    """输入音频「读到了目标的结尾没有」（0~1），固定窗口滑动判断。
 
-    取目标末尾 ``max(6, 15%)`` 个 token（上限 30），与整段转写求 LCS。
-    用户还在说中间部分时，结尾 token 尚未出现，这个值会明显偏低，
-    因此可以用它挡住“对齐率够了但其实没说完”的误收段。
+    两边都取末尾 ``TAIL_WINDOW_TOKENS`` 个 token 求 LCS：
+
+    - ASR 说到一半时，它的末尾在目标的**前面**，与目标末尾的窗口对不上；
+    - 真正说完时，两边末尾窗口高度重合。
+
+    这个判据与目标长短无关。原先用「目标末尾 15%、上限 30」去对整段 ASR，
+    窗口会随长度放大：115 字的段落在识别到 85% 时覆盖率仍只有 0.18，
+    收段只能退到 3 秒强制静音。
     """
     asr_tokens = tokenize_text(asr_text)
     target_tokens = tokenize_text(target_text)
-    if not target_tokens:
+    if not target_tokens or not asr_tokens:
         return 0.0
-    span = min(
-        len(target_tokens),
-        TAIL_RATIO_MAX_TOKENS,
-        max(TAIL_RATIO_MIN_TOKENS, int(len(target_tokens) * TAIL_RATIO_SPAN)),
-    )
+    span = min(len(target_tokens), TAIL_WINDOW_TOKENS)
     tail = target_tokens[-span:]
-    matched = longest_common_subsequence_length(asr_tokens, tail)
+    # 只拿 ASR 的末尾窗口去比：中间内容说没说到由整体 ratio 管。
+    probe = asr_tokens[-span:]
+    matched = longest_common_subsequence_length(probe, tail)
     return matched / len(tail)
+
+
+def spoken_progress(asr_text: str, target_text: str) -> int:
+    """识别到的内容在目标文本里推进到第几个 token（滑动定位）。
+
+    在目标里找与「ASR 末尾 ``TAIL_WINDOW_TOKENS`` 个 token」最匹配的位置，
+    返回该位置的结束下标。用于判断「用户读到哪儿了」，与目标长短无关。
+    """
+    asr_tokens = tokenize_text(asr_text)
+    target_tokens = tokenize_text(target_text)
+    if not target_tokens or not asr_tokens:
+        return 0
+    window = min(len(asr_tokens), TAIL_WINDOW_TOKENS * 2)
+    probe = asr_tokens[-window:]
+    best_end = 0
+    best_score = 0
+    for end in range(1, len(target_tokens) + 1):
+        start = max(0, end - len(probe))
+        segment = target_tokens[start:end]
+        score = longest_common_subsequence_length(probe, segment)
+        # 同样得分取更靠后的位置：ASR 的尾巴更可能对应目标的后段。
+        if score >= best_score:
+            best_score = score
+            best_end = end
+    return best_end
 
 
 def should_auto_complete(
@@ -179,15 +216,28 @@ def should_auto_complete(
     """
     if ratio < 0.85:
         return False
-    if tail_ratio < TAIL_MIN_RATIO:
+    if asr_tokens >= target_tokens:
+        # token 数与目标完全一致，说明整句都识别到了：结尾自然已经说到，
+        # 不必再等 tail_ratio。长句上 tail_ratio 很不灵敏——实测 115 字
+        # 的段落在识别到 85% 时 tail 仍只有 0.18，会一路掉到 3 秒强制静音，
+        # 用户听感就是“说完很久才收段”。
+        return True
+    # 短目标（不超过两个窗口）容错空间太小：窗口只要 60% 就放行，
+    # 会让「10 个字只读到 6 个」看起来像说完了。短稿要求窗口基本读全。
+    required_tail = (
+        TAIL_SHORT_MIN_RATIO if target_tokens <= TAIL_WINDOW_TOKENS * 2 else TAIL_MIN_RATIO
+    )
+    if tail_ratio < required_tail:
         # 结尾没说到：可能还在说，也可能 ASR 把结尾吞了。
         # 只有“已经安静很久”才认作说完，避免卡死在 9x%。
+        # 短目标不吃这条兜底：它总共十几个字，12/13 也可能只是没念完最后
+        # 一个词，等 3 秒就收段会让用户觉得“话没说完就被切断”。
+        if target_tokens <= TAIL_WINDOW_TOKENS * 2:
+            return False
         return (
             ratio >= AUTO_COMPLETE_MIN_RATIO
             and silence_ms >= AUTO_COMPLETE_FORCED_SILENCE_MS
         )
-    if asr_tokens >= target_tokens:
-        return True
     return (
         ratio >= AUTO_COMPLETE_MIN_RATIO
         and silence_ms >= AUTO_COMPLETE_SILENCE_MS
